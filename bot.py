@@ -150,6 +150,7 @@ HELP_TEXT = (
     "🤫 صراحة | 🤔 خيروك | 😂 نكتة\n"
     "📥 تحميل | 📖 قرآن | ✨ زخرفة | قائمة (أزرار)\n"
     "👑 للإدارة والحماية: اكتب أوامر الإدارة\n"
+    "⭐ نقاطي | الرتب | ترتيب النقاط | سرعة (لعبة)\n"
     "/help - المساعدة"
 )
 
@@ -1594,6 +1595,147 @@ reg(c_deco, "زخرفة", "زخرفه", "زخرف")
 reg(c_dl, "تحميل", "حمل", "download")
 reg(c_menu, "قائمة", "قايمة", "menu", "القائمة")
 
+# ================================================================== المرحلة 2: النقاط والرتب + لعبة السرعة
+POINTS_FILE = "points.json"
+POINTS = load(POINTS_FILE)   # {chat_id: {user_id: {"p": نقاط, "name": اسم, "last": آخر نقطة}}}
+RANKS = [(0, "🌱 مبتدئ"), (50, "🙂 عضو"), (150, "💬 متفاعل"), (400, "⭐ نجم"),
+         (800, "🔥 محترف"), (1500, "💎 أسطورة"), (3000, "👑 ملك الجروب")]
+MSG_COOLDOWN = 20   # ثانية بين كل نقطة رسالة (عشان ما حدش يعمل سبام نقاط)
+SPEED_WORDS = ["مدرسة", "تليجرام", "برمجة", "كمبيوتر", "موبايل", "سيارة", "حديقة", "مكتبة", "شوكولاتة",
+               "اسكندرية", "فلسطين", "رمضان", "طيارة", "جامعة", "قهوة", "صحراء", "مستشفى", "ملعب",
+               "صاروخ", "كهرباء", "مطبخ", "سلحفاة", "عصفور", "بطيخ", "نظارة"]
+_pts_saved = {"t": 0}
+
+def pts_save(force=False):
+    if force or time.time() - _pts_saved["t"] > 30:
+        _pts_saved["t"] = time.time()
+        save(POINTS_FILE, POINTS)
+
+def prank(p):
+    cur = RANKS[0][1]
+    nxt = None
+    for i, (need, name) in enumerate(RANKS):
+        if p >= need:
+            cur = name
+            nxt = RANKS[i + 1] if i + 1 < len(RANKS) else None
+    return cur, nxt
+
+def pacc(chat_id, user):
+    d = POINTS.setdefault(str(chat_id), {}).setdefault(str(user.id), {"p": 0, "name": "", "last": 0})
+    d["name"] = user.first_name or "عضو"
+    return d
+
+def add_points(chat_id, user, n):
+    """بيرجع (النقاط الجديدة, رتبة جديدة لو اترقّى)."""
+    d = pacc(chat_id, user)
+    before = prank(d["p"])[0]
+    d["p"] += n
+    after = prank(d["p"])[0]
+    pts_save()
+    return d["p"], (after if after != before else None)
+
+async def c_mypoints(update, ctx):
+    chat = update.effective_chat
+    if chat.type not in ("group", "supergroup"):
+        return await reply(update, "النقاط للجروبات بس 👥")
+    r = update.message.reply_to_message
+    u = r.from_user if (r and r.from_user and not r.from_user.is_bot) else update.effective_user
+    d = pacc(chat.id, u)
+    cur, nxt = prank(d["p"])
+    board = sorted(POINTS.get(str(chat.id), {}).items(), key=lambda kv: -kv[1]["p"])
+    pos = next((i + 1 for i, (k, _) in enumerate(board) if k == str(u.id)), "-")
+    txt = "%s\n⭐ النقاط: %d\n🏅 الرتبة: %s\n📊 ترتيبك: %s من %d" % (
+        mention(u.id, uname(u)) if "uname" in globals() else html.escape(u.first_name or ""),
+        d["p"], cur, pos, len(board))
+    if nxt:
+        txt += "\n⬆️ باقي %d نقطة على %s" % (nxt[0] - d["p"], nxt[1])
+    await reply(update, txt, parse_mode=ParseMode.HTML)
+
+async def c_toppoints(update, ctx):
+    chat = update.effective_chat
+    if chat.type not in ("group", "supergroup"):
+        return await reply(update, "النقاط للجروبات بس 👥")
+    board = sorted(POINTS.get(str(chat.id), {}).items(), key=lambda kv: -kv[1]["p"])[:10]
+    if not board:
+        return await reply(update, "لسه مفيش نقاط. اكتبوا في الجروب والعبوا «سرعة» 🎮")
+    medals = ["🥇", "🥈", "🥉"]
+    lines = ["%s %s - %d (%s)" % (medals[i] if i < 3 else "%d)" % (i + 1), html.escape(v["name"]), v["p"], prank(v["p"])[0])
+             for i, (_, v) in enumerate(board)]
+    await reply(update, "🏆 متصدرين النقاط:\n" + "\n".join(lines), parse_mode=ParseMode.HTML)
+
+async def c_ranks(update, ctx):
+    lines = ["%s - من %d نقطة" % (n, need) for need, n in RANKS]
+    await reply(update, "🏅 الرتب:\n" + "\n".join(lines) +
+                "\n\nبتاخد نقطة على الرسالة (كل %d ثانية) و10 نقاط لو كسبت «سرعة»." % MSG_COOLDOWN)
+
+async def speed_timeout(ctx, chat_id, word):
+    await asyncio.sleep(30)
+    g = ctx.bot_data.get("speed", {}).get(chat_id)
+    if g and g["word"] == word:
+        ctx.bot_data["speed"].pop(chat_id, None)
+        try:
+            await ctx.bot.send_message(chat_id, "⌛ الوقت خلص. محدش كتب الكلمة «%s»." % word)
+        except Exception:
+            pass
+
+async def c_speed(update, ctx):
+    chat = update.effective_chat
+    if chat.type not in ("group", "supergroup"):
+        return await reply(update, "اللعبة دي للجروبات بس 👥")
+    st = ctx.bot_data.setdefault("speed", {})
+    if chat.id in st:
+        return await reply(update, "فيه جولة شغالة! اكتب الكلمة: «%s»" % st[chat.id]["word"])
+    word = random.choice(SPEED_WORDS)
+    st[chat.id] = {"word": word, "t": time.time()}
+    await reply(update, "⚡ لعبة السرعة!\nأول واحد يكتب الكلمة دي بالظبط يكسب 10 نقاط:\n\n👉 %s\n\n(30 ثانية)" % word)
+    asyncio.create_task(speed_timeout(ctx, chat.id, word))
+
+async def pts_handler(update, ctx):
+    """بيشتغل بعد باقي الأوامر: بيحسب نقطة الرسالة وإجابة لعبة السرعة."""
+    msg, chat, u = update.message, update.effective_chat, update.effective_user
+    if not msg or not msg.text or not u or u.is_bot or chat.type not in ("group", "supergroup"):
+        return
+    st = ctx.bot_data.get("speed", {})
+    g = st.get(chat.id)
+    if g and nar(msg.text.strip()) == nar(g["word"]):
+        st.pop(chat.id, None)
+        total, newrank = add_points(chat.id, u, 10)
+        t = "🏁 %s كسب في %.1f ثانية! +10 نقاط (المجموع %d)" % (
+            html.escape(u.first_name or "عضو"), time.time() - g["t"], total)
+        if newrank:
+            t += "\n🎉 رتبة جديدة: " + newrank
+        pts_save(True)
+        return await reply(update, t)
+    if msg.text.startswith("/"):
+        return
+    d = pacc(chat.id, u)
+    if time.time() - d["last"] < MSG_COOLDOWN:
+        return
+    d["last"] = time.time()
+    total, newrank = add_points(chat.id, u, 1)
+    if newrank:
+        pts_save(True)
+        await reply(update, "🎉 مبروك %s! بقيت %s (%d نقطة)" % (html.escape(u.first_name or "عضو"), newrank, total))
+
+STAGE2_PHRASES = {}
+def sreg(fn, *names):
+    for n in names:
+        STAGE2_PHRASES[nar(n)] = fn
+sreg(c_mypoints, "نقاطي", "نقاط", "رتبتي", "مستواي", "نقاطه")
+sreg(c_toppoints, "ترتيب النقاط", "متصدرين النقاط", "المتصدرين", "توب النقاط")
+sreg(c_ranks, "الرتب", "رتب", "قائمة الرتب")
+sreg(c_speed, "سرعة", "سرعه", "لعبة السرعة", "لعبة سرعة")
+_S2_SORTED = sorted(STAGE2_PHRASES, key=lambda p: -len(p))
+
+async def try_stage2(update, ctx):
+    n = nar(update.message.text.strip().lstrip("/"))
+    n = re.sub(r"@\w+", "", n, count=1).strip() if n.split() and "@" in n.split()[0] else n
+    for p in _S2_SORTED:
+        if n == p or (n.startswith(p + " ") and p in ("نقاطي", "رتبتي", "نقاط")):
+            await STAGE2_PHRASES[p](update, ctx)
+            return True
+    return False
+
 STRIP = "،,.!؟?:؛ \u200f\u200e"
 
 async def router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1617,6 +1759,8 @@ async def router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             logging.exception("admin error")
             await reply(update, "حصل خطأ: " + str(e)[:150])
             return
+    if update.effective_chat.type in ("group", "supergroup") and await try_stage2(update, ctx):
+        return
     first = text.split()[0] if text.split() else ""
     cmd = first.strip(STRIP).lstrip("/").split("@")[0].lower()
     fn = COMMANDS.get(cmd)
@@ -1670,6 +1814,7 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_settings, pattern=r"^st:"))
     app.add_handler(CallbackQueryHandler(cb_menu, pattern=r"^menu:"))
     app.add_handler(ChatMemberHandler(on_member, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.TEXT, pts_handler), group=2)
     app.add_error_handler(on_error)
     try:  # اختبار الكتابة مرة عند التشغيل
         save("_write_test.json", {"ok": 1})
