@@ -8,7 +8,7 @@ import os, json, time, random, asyncio, html, logging
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
-from telegram.ext import (Application, MessageHandler, CallbackQueryHandler,
+from telegram.ext import (Application, MessageHandler, CallbackQueryHandler, ChatMemberHandler,
                           ContextTypes, filters)
 
 logging.basicConfig(level=logging.WARNING)
@@ -167,7 +167,7 @@ GAMES_TEXT = (
     "10) صراحة: صراحة\n"
     "11) لو خيروك: خيروك\n"
     "12) نكتة: نكتة\n"
-    "13) لعبة البنك: رصيد - راتب - تحويل - ترتيب\n"
+    "13) لعبة البنك: اكتب البنك\n"
     "14) رهان وسلوت: رهان 100 / سلوت 100\n"
     "15) اختار: اختار شاي قهوة عصير"
 )
@@ -205,16 +205,8 @@ async def download_audio(update, ctx, q):
     wait = await reply(update, "بدور على الأغنية... 🔎")
 
     def dl():
-        import yt_dlp
-        with yt_dlp.YoutubeDL(ydl_opts()) as y:
-            if q.startswith("http"):
-                info = y.extract_info(q, download=False)
-            else:
-                info = y.extract_info("ytsearch1:" + q, download=False)["entries"][0]
-            if (info.get("duration") or 0) > 1200:
-                raise ValueError("الأغنية طويلة (أكتر من 20 دقيقة)")
-            info = y.extract_info(info.get("webpage_url") or q, download=True)
-            return y.prepare_filename(info), info.get("title", q), info.get("duration")
+        import ytfallback
+        return ytfallback.fetch_audio(q, ".")
 
     path = None
     try:
@@ -536,29 +528,70 @@ async def c_slot(update, ctx):
     save(BANK_FILE, BANK)
     await reply(update, "%s\n%s\nرصيدك: %d" % (" | ".join(r), msg, a["bal"]))
 
+BANK_HELP = (
+    "💰 البنك:\n\n"
+    "رصيد - رصيدك\n"
+    "راتب - راتب 500 كل ساعة\n"
+    "ترتيب - أغنى 10\n"
+    "تحويل 100 - بالرد على رسالة الشخص\n"
+    "رهان 100 - رهان بنسبة 50%\n"
+    "سلوت 100 - ماكينة الحظ 🎰"
+)
+
+async def c_bank(update, ctx):
+    a = acc(update.effective_user)
+    save(BANK_FILE, BANK)
+    await reply(update, BANK_HELP + "\n\nرصيدك دلوقتي: %d 💰" % a["bal"])
+
 # ------------------------------------------------------------------ تاك للكل
+TAG_LAST = {}
+
 async def c_tag(update, ctx):
     chat = update.effective_chat
     if chat.type not in ("group", "supergroup"):
         await reply(update, "الأمر ده للجروبات بس 👥")
         return
-    users = dict(MEMBERS.get(str(chat.id), {}))
+    cid = str(chat.id)
+    if time.time() - TAG_LAST.get(cid, 0) < 60:
+        await reply(update, "استنى دقيقة بين كل تاك والتاني ⏳")
+        return
+    TAG_LAST[cid] = time.time()
+    users = {}
+    users.update(MEMBERS.get(cid, {}))
+    for uid, v in STATS.get(cid, {}).items():   # كل اللي كتبوا من وقت ما البوت اشتغل
+        users.setdefault(uid, v.get("name") or "عضو")
+    n_admins = 0
     try:
         for adm in await ctx.bot.get_chat_administrators(chat.id):
             if not adm.user.is_bot:
                 users[str(adm.user.id)] = adm.user.first_name
+                n_admins += 1
     except Exception:
         pass
+    me = await ctx.bot.get_me()
+    users.pop(str(me.id), None)
     parts = update.message.text.split(None, 1)
-    note = html.escape(parts[1]) if len(parts) > 1 else "📢 تاك للكل"
+    note = parts[1].strip() if len(parts) > 1 else ""
+    if nar(note) in ("للكل", "الكل", "كلكم", "للجميع", "الجميع"):
+        note = ""
+    note = html.escape(note) if note else "📢 تاك للكل"
     if not users:
         await reply(update, "لسه معرفش حد هنا. لازم الناس تكتب في الجروب وأنا أحفظهم.")
         return
-    items = [mention(i, n) for i, n in users.items()]
+    items = [mention(i, n) for i, n in list(users.items())[:300]]
+    total_members = None
+    try:
+        total_members = await ctx.bot.get_chat_member_count(chat.id)
+    except Exception:
+        pass
+    head = "✅ هعمل تاك لـ %d عضو" % len(items)
+    if total_members:
+        head += " من %d في الجروب (الباقي لسه ما كتبش ولا انضم والبوت شغال)" % total_members
+    await update.message.reply_text(head)
     for k in range(0, len(items), 5):
         await update.message.reply_text(note + "\n" + " ".join(items[k:k + 5]),
                                         parse_mode=ParseMode.HTML)
-        await asyncio.sleep(1)
+        await asyncio.sleep(1.5)
 
 async def track(update, ctx):
     chat = update.effective_chat
@@ -571,6 +604,9 @@ async def track(update, ctx):
     if update.message and update.message.new_chat_members:
         users += [u for u in update.message.new_chat_members if not u.is_bot]
     changed = False
+    lm = update.message.left_chat_member if update.message else None
+    if lm and m.pop(str(lm.id), None) is not None:
+        changed = True
     for u in users:
         if m.get(str(u.id)) != u.first_name:
             m[str(u.id)] = u.first_name
@@ -1546,12 +1582,13 @@ reg(c_dice, "نرد", "dice")
 reg(c_coin, "عملة", "عمله", "coin")
 reg(c_choose, "اختار", "اختر")
 reg(c_balance, "رصيد", "فلوسي", "balance")
+reg(c_bank, "البنك", "بنك", "bank")
 reg(c_salary, "راتب", "salary")
 reg(c_top, "ترتيب", "الاغنى", "الأغنى", "top")
 reg(c_transfer, "تحويل", "حول")
 reg(c_bet, "رهان", "bet")
 reg(c_slot, "سلوت", "slot")
-reg(c_tag, "تاك", "tag", "all", "منشن")
+reg(c_tag, "تاك", "تاك_للكل", "tag", "all", "منشن", "منشن_للكل")
 reg(c_quran, "قرآن", "قران", "quran")
 reg(c_deco, "زخرفة", "زخرفه", "زخرف")
 reg(c_dl, "تحميل", "حمل", "download")
@@ -1564,7 +1601,10 @@ async def router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not msg or not msg.text or not update.effective_user:
         return
     text = msg.text.strip()
-    if text.split() and nar(text) in ("قائمه الاوامر",):
+    if nar(text).startswith("لعبه البنك"):
+        await c_bank(update, ctx)
+        return
+    if nar(text) in ("قائمه الاوامر",):
         await c_help(update, ctx)
         if update.effective_chat.type in ("group", "supergroup"):
             await reply(update, ADMIN_HELP)
@@ -1596,6 +1636,21 @@ async def router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if len(text) == 1:
         await handle_letter(update, ctx, text)
 
+async def on_member(update, ctx):
+    """انضمام/مغادرة (بيوصل لو البوت مشرف)."""
+    cm = update.chat_member
+    if not cm or cm.chat.type not in ("group", "supergroup"):
+        return
+    m = MEMBERS.setdefault(str(cm.chat.id), {})
+    u = cm.new_chat_member.user
+    if u.is_bot:
+        return
+    if cm.new_chat_member.status in ("left", "kicked"):
+        m.pop(str(u.id), None)
+    else:
+        m[str(u.id)] = u.first_name
+    save(MEMBERS_FILE, MEMBERS)
+
 async def on_error(update, ctx):
     logging.error("error: %s", ctx.error)
 
@@ -1614,6 +1669,7 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_quiz, pattern=r"^qz:"))
     app.add_handler(CallbackQueryHandler(cb_settings, pattern=r"^st:"))
     app.add_handler(CallbackQueryHandler(cb_menu, pattern=r"^menu:"))
+    app.add_handler(ChatMemberHandler(on_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_error_handler(on_error)
     try:  # اختبار الكتابة مرة عند التشغيل
         save("_write_test.json", {"ok": 1})
@@ -1621,7 +1677,7 @@ def main():
     except Exception:
         STORAGE["ok"] = False
     print("البوت شغال... التخزين:", "شغال" if STORAGE["ok"] else "مش شغال")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
     main()
