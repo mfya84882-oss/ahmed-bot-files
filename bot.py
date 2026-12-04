@@ -1798,6 +1798,119 @@ async def on_member(update, ctx):
 async def on_error(update, ctx):
     logging.error("error: %s", ctx.error)
 
+# ------------------------------------------------------------------ بوت التواصل (ثريد منفصل)
+# بوت تاني بتوكن تاني: أي حد يكلمه، الرسالة توصلك وإنت ترد من البوت.
+# حط توكنه هنا (من BotFather) أو في متغير CONTACT_BOT_TOKEN. لو سيبته زي ما هو مش هيشتغل والبوت الأساسي يكمل عادي.
+CONTACT_BOT_TOKEN = os.environ.get("CONTACT_BOT_TOKEN") or "PASTE_CONTACT_BOT_TOKEN_HERE"
+CONTACT_OWNER_ID = int(os.environ.get("CONTACT_OWNER_ID", "7222040716"))
+CONTACT_DB = "contact_users.json"
+
+def contact_bot_run():
+    import urllib.parse
+    api = "https://api.telegram.org/bot%s/" % CONTACT_BOT_TOKEN
+    owner = CONTACT_OWNER_ID
+    db = load(CONTACT_DB)
+    users = db.get("users", {})
+    banned = set(db.get("banned", []))
+    route = {}
+    st = {"target": None}
+
+    def persist():
+        save(CONTACT_DB, {"users": users, "banned": list(banned)})
+
+    def call(method, **p):
+        data = urllib.parse.urlencode({k: json.dumps(v) if isinstance(v, (dict, list)) else v
+                                       for k, v in p.items()}).encode()
+        try:
+            with urllib.request.urlopen(api + method, data, timeout=70) as r:
+                return json.load(r)
+        except Exception as e:
+            logging.warning("contact bot %s: %s", method, e)
+            return {}
+
+    def send(chat, text, **kw):
+        return call("sendMessage", chat_id=chat, text=text, **kw)
+
+    def name_of(u):
+        n = ((u.get("first_name") or "") + " " + (u.get("last_name") or "")).strip()
+        return n + (" @%s" % u["username"] if u.get("username") else "") + " (id %s)" % u["id"]
+
+    def kb(uid):
+        return {"inline_keyboard": [[{"text": "رد", "callback_data": "r:%s" % uid},
+                                     {"text": "حظر", "callback_data": "b:%s" % uid}]]}
+
+    def from_owner(m):
+        t = m.get("text", "") or ""
+        if t.startswith("/start") or t.startswith("/help"):
+            send(owner, "بوت التواصل شغال. أي رسالة توصل هنا، دوس رد أو اعمل Reply عليها.\n/stats /unban <id> /cancel")
+        elif t == "/stats":
+            send(owner, "المستخدمين: %d  المحظورين: %d" % (len(users), len(banned)))
+        elif t == "/cancel":
+            st["target"] = None; send(owner, "تم الإلغاء.")
+        elif t.startswith("/unban"):
+            try:
+                banned.discard(int(t.split()[1])); persist(); send(owner, "تم فك الحظر.")
+            except Exception:
+                send(owner, "الاستخدام: /unban <id>")
+        else:
+            uid = route.get((m.get("reply_to_message") or {}).get("message_id")) or st["target"]
+            if not uid:
+                return send(owner, "دوس زر رد تحت رسالة الأول، أو اعمل Reply عليها.")
+            call("copyMessage", chat_id=uid, from_chat_id=owner, message_id=m["message_id"])
+            send(owner, "اتبعتت.")
+
+    def from_user(m):
+        u = m["from"]; uid = u["id"]
+        if uid in banned:
+            return
+        if str(uid) not in users:
+            users[str(uid)] = {"name": name_of(u)}; persist()
+            send(uid, "أهلا! ابعت رسالتك وهتوصل.")
+        r = send(owner, "من %s:" % name_of(u), reply_markup=kb(uid))
+        c = call("copyMessage", chat_id=owner, from_chat_id=uid, message_id=m["message_id"], reply_markup=kb(uid))
+        for x in (r, c):
+            mid = (x.get("result") or {}).get("message_id")
+            if mid:
+                route[mid] = uid
+
+    def from_cb(q):
+        if q["from"]["id"] != owner:
+            return
+        act, uid = q["data"].split(":"); uid = int(uid)
+        if act == "r":
+            st["target"] = uid
+            send(owner, "بترد على %s. اكتب رسالتك (/cancel للإلغاء)." % (users.get(str(uid), {}).get("name", uid)))
+        else:
+            banned.add(uid); persist(); send(owner, "تم الحظر.")
+        call("answerCallbackQuery", callback_query_id=q["id"])
+
+    off = 0
+    while True:
+        try:
+            res = call("getUpdates", offset=off, timeout=50, allowed_updates=["message", "callback_query"])
+            for up in res.get("result", []):
+                off = up["update_id"] + 1
+                try:
+                    if "callback_query" in up:
+                        from_cb(up["callback_query"])
+                    elif "message" in up and up["message"].get("chat", {}).get("type") == "private":
+                        m = up["message"]
+                        (from_owner if m["from"]["id"] == owner else from_user)(m)
+                except Exception as e:
+                    logging.warning("contact bot handler: %s", e)
+            if not res:
+                time.sleep(5)
+        except Exception as e:
+            logging.warning("contact bot loop: %s", e); time.sleep(5)
+
+def start_contact_bot():
+    if CONTACT_BOT_TOKEN.startswith("PASTE_"):
+        print("بوت التواصل: مش متفعل (حط CONTACT_BOT_TOKEN)")
+        return
+    import threading
+    threading.Thread(target=contact_bot_run, daemon=True).start()
+    print("بوت التواصل شغال")
+
 # ------------------------------------------------------------------ تشغيل
 def main():
     token = os.environ.get("BOT_TOKEN")
@@ -1822,6 +1935,10 @@ def main():
     except Exception:
         STORAGE["ok"] = False
     print("البوت شغال... التخزين:", "شغال" if STORAGE["ok"] else "مش شغال")
+    try:
+        start_contact_bot()
+    except Exception as e:
+        logging.warning("contact bot start failed: %s", e)
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
