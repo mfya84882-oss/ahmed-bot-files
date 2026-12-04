@@ -1903,10 +1903,32 @@ def contact_bot_run():
         except Exception as e:
             logging.warning("contact bot loop: %s", e); time.sleep(5)
 
+import urllib.parse
+
+def contact_diag(text):
+    """بيبعتلك سبب المشكلة على تليجرام من البوت الأساسي (مفيش لوجات في الاستضافة)."""
+    try:
+        data = urllib.parse.urlencode({"chat_id": CONTACT_OWNER_ID, "text": text}).encode()
+        urllib.request.urlopen("https://api.telegram.org/bot%s/sendMessage" % os.environ.get("BOT_TOKEN", ""), data, timeout=20)
+    except Exception as e:
+        logging.warning("diag failed: %s", e)
+
 def start_contact_bot():
+    import urllib.parse
     if not CONTACT_BOT_TOKEN:
         print("بوت التواصل: مش متفعل (ضيف CONTACT_BOT_TOKEN في Environment variables)")
+        contact_diag("بوت التواصل مش شغال: متغير CONTACT_BOT_TOKEN فاضي أو اسمه غلط في الاستضافة.")
         return
+    if CONTACT_BOT_TOKEN == (os.environ.get("BOT_TOKEN") or "").strip():
+        contact_diag("بوت التواصل مش شغال: CONTACT_BOT_TOKEN هو نفس BOT_TOKEN. لازم توكن بوت التواصل (MafiVIPBot) هو اللي في CONTACT_BOT_TOKEN.")
+        return
+    try:
+        me = json.load(urllib.request.urlopen("https://api.telegram.org/bot%s/getMe" % CONTACT_BOT_TOKEN, timeout=20))
+        uname = me["result"]["username"]
+    except Exception as e:
+        contact_diag("بوت التواصل مش شغال: التوكن في CONTACT_BOT_TOKEN مرفوض من تليجرام (%s). انسخه تاني من BotFather من غير مسافات." % type(e).__name__)
+        return
+    contact_diag("بوت التواصل شغال: @%s" % uname)
     import threading
     threading.Thread(target=contact_bot_run, daemon=True).start()
     print("بوت التواصل شغال")
