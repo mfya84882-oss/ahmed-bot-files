@@ -1800,8 +1800,8 @@ async def on_error(update, ctx):
 
 # ------------------------------------------------------------------ بوت التواصل (ثريد منفصل)
 # بوت تاني بتوكن تاني: أي حد يكلمه، الرسالة توصلك وإنت ترد من البوت.
-# حط توكنه هنا (من BotFather) أو في متغير CONTACT_BOT_TOKEN. لو سيبته زي ما هو مش هيشتغل والبوت الأساسي يكمل عادي.
-CONTACT_BOT_TOKEN = os.environ.get("CONTACT_BOT_TOKEN") or "PASTE_CONTACT_BOT_TOKEN_HERE"
+# التوكن بيتقرا من متغير البيئة CONTACT_BOT_TOKEN في الاستضافة. لو سيبته زي ما هو مش هيشتغل والبوت الأساسي يكمل عادي.
+CONTACT_BOT_TOKEN = (os.environ.get("CONTACT_BOT_TOKEN") or "").strip()
 CONTACT_OWNER_ID = int(os.environ.get("CONTACT_OWNER_ID", "7222040716"))
 CONTACT_DB = "contact_users.json"
 
@@ -1904,8 +1904,8 @@ def contact_bot_run():
             logging.warning("contact bot loop: %s", e); time.sleep(5)
 
 def start_contact_bot():
-    if CONTACT_BOT_TOKEN.startswith("PASTE_"):
-        print("بوت التواصل: مش متفعل (حط CONTACT_BOT_TOKEN)")
+    if not CONTACT_BOT_TOKEN:
+        print("بوت التواصل: مش متفعل (ضيف CONTACT_BOT_TOKEN في Environment variables)")
         return
     import threading
     threading.Thread(target=contact_bot_run, daemon=True).start()
