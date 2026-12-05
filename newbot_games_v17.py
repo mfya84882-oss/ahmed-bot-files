@@ -1,0 +1,2620 @@
+# بوت تليجرام - النسخة 17: قسم ألعاب كبير (فردي + معلومات + جماعي) + كل مزايا v16: تشخيص الذكاء الاصطناعي للمالك + موديل احتياطي + صورة الترحيب متسامحة + كل مزايا v15: ذكاء الجروب (رد على أي رسالة) بمفتاح للمالك + كل مزايا v14: ترحيب بصورة (صورة المالك أو صورة بروفايل البوت) + كل مزايا v13: رد ذكي على أي رسالة في الخاص + ذكر البوت في الجروبات (فوق v12): مخالفات واعتراضات + اعدادات الجروب + قروب تقارير + حظر عام (فوق كل مزايا v11): نقاط + ترتيب + ألعاب + ذكاء اصطناعي (Gemini) + حماية جروب + تواصل مع المالك + موسيقى + ردود + تحميل وقرآن وأذان
+import json, re, datetime, os, tempfile, shutil, glob, urllib.request, urllib.parse, sqlite3, logging, random, time, json, asyncio, urllib.request, urllib.error
+from telegram import Update, ChatPermissions, ReplyKeyboardMarkup, KeyboardButton
+from telegram.ext import ApplicationHandlerStop, ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+
+try:
+    OWNER_ID = int(os.environ.get("OWNER_ID", "7222040716"))
+except ValueError:
+    OWNER_ID = 7222040716
+WELCOME_PHOTO = "welcome.jpg"  # اختياري: حط صورة بالاسم ده جنب الملف
+TOKEN = os.environ.get("BOT_TOKEN")
+if not TOKEN:
+    raise SystemExit("حط التوكن في BOT_TOKEN الأول: export BOT_TOKEN='...'")
+
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
+# لو موديل مش شغال البوت بيجرب اللي بعده. تقدر تحط موديلك: export GEMINI_MODEL=اسم
+MODELS = [m for m in [os.environ.get("GEMINI_MODEL"), "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"] if m]
+SYSTEM = "إنت مساعد ودود في جروب تليجرام. جاوب بالعربي المصري باختصار (أقل من 150 كلمة) إلا لو السائل كتب بلغة تانية."
+last_ai = {}
+
+FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL") or "gemini-2.0-flash"
+LAST_AI = {"model": None, "fallback": False, "errors": []}
+
+def _gemini_call(m, prompt):
+    """نداء واحد لموديل واحد. بيرجع (True, نص) أو (False, وصف الخطأ)."""
+    url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % m
+    body = json.dumps({"systemInstruction": {"parts": [{"text": SYSTEM}]},
+                       "contents": [{"parts": [{"text": prompt[:2000]}]}]}).encode()
+    req = urllib.request.Request(url, body, {"Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY})
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            d = json.load(r)
+        return True, d["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except urllib.error.HTTPError as e:
+        raw = ""
+        try:
+            raw = e.read().decode("utf-8", "ignore")
+        except Exception:
+            pass
+        msg = ""
+        try:
+            msg = json.loads(raw).get("error", {}).get("message", "") or ""
+        except Exception:
+            msg = " ".join(raw.split())
+        msg = " ".join(str(msg).split())[:200]
+        return False, ("HTTP %d %s" % (e.code, msg)).strip()
+    except Exception as e:
+        return False, type(e).__name__
+
+def gemini(prompt):
+    """بيجرب الموديلات، وبعدين موديل احتياطي لو المشكلة مش في المفتاح."""
+    errs = []
+    LAST_AI["model"] = None
+    LAST_AI["fallback"] = False
+    for m in MODELS:
+        ok, out = _gemini_call(m, prompt)
+        if ok:
+            LAST_AI["model"] = m
+            LAST_AI["errors"] = errs[:]
+            return out
+        errs.append("%s: %s" % (m, out))
+        LAST_AI["errors"] = errs[:]
+        if out.startswith("HTTP 401") or out.startswith("HTTP 403"):
+            break
+    auth_bad = any(("HTTP 401" in e or "HTTP 403" in e) for e in errs)
+    if FALLBACK_MODEL and FALLBACK_MODEL not in MODELS and not auth_bad:
+        ok, out = _gemini_call(FALLBACK_MODEL, prompt)
+        if ok:
+            LAST_AI["model"] = FALLBACK_MODEL
+            LAST_AI["fallback"] = True
+            LAST_AI["errors"] = errs[:]
+            return out
+        errs.append("%s: %s" % (FALLBACK_MODEL, out))
+        LAST_AI["errors"] = errs[:]
+    return "ERR:" + " | ".join(errs)[:400]
+
+logging.basicConfig(level=logging.INFO)
+# لا تسمح للمكتبات بطباعة رابط الـ API (فيه التوكن) في اللوج
+for _n in ("httpx", "httpcore", "telegram", "telegram.ext", "apscheduler", "urllib3"):
+    logging.getLogger(_n).setLevel(logging.WARNING)
+db = sqlite3.connect("bot.db", check_same_thread=False)
+db.execute("CREATE TABLE IF NOT EXISTS pts (chat INTEGER, uid INTEGER, name TEXT, p INTEGER DEFAULT 0, PRIMARY KEY(chat, uid))")
+db.execute("CREATE TABLE IF NOT EXISTS daily (chat INTEGER, uid INTEGER, t INTEGER, PRIMARY KEY(chat, uid))")
+db.execute("CREATE TABLE IF NOT EXISTS settings (chat INTEGER PRIMARY KEY, prot INTEGER DEFAULT 0)")
+db.execute("CREATE TABLE IF NOT EXISTS warns (chat INTEGER, uid INTEGER, n INTEGER DEFAULT 0, PRIMARY KEY(chat, uid))")
+db.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, name TEXT, username TEXT, joined TEXT DEFAULT CURRENT_TIMESTAMP)")
+db.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, text TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP)")
+db.execute("CREATE TABLE IF NOT EXISTS replies (keyword TEXT PRIMARY KEY, answer TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS gset (name TEXT PRIMARY KEY, value TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS chats (id INTEGER PRIMARY KEY, title TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS music_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, file_id TEXT, title TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS relay (owner_msg INTEGER PRIMARY KEY, user_id INTEGER)")
+db.execute("CREATE TABLE IF NOT EXISTS violations (id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER, uid INTEGER, name TEXT, reason TEXT, action TEXT, ts TEXT DEFAULT CURRENT_TIMESTAMP)")
+db.execute("CREATE TABLE IF NOT EXISTS appeals (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, name TEXT, chat INTEGER, vid INTEGER, text TEXT, status TEXT DEFAULT 'جديد', ts TEXT DEFAULT CURRENT_TIMESTAMP)")
+db.execute("CREATE TABLE IF NOT EXISTS gban (uid INTEGER PRIMARY KEY, name TEXT, ts TEXT DEFAULT CURRENT_TIMESTAMP)")
+db.execute("CREATE TABLE IF NOT EXISTS news (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, ts TEXT DEFAULT CURRENT_TIMESTAMP)")
+db.execute("CREATE TABLE IF NOT EXISTS cset (chat INTEGER, name TEXT, value TEXT, PRIMARY KEY(chat, name))")
+db.commit()
+
+def add_points(chat, uid, name, n):
+    db.execute("INSERT OR IGNORE INTO pts(chat,uid,name,p) VALUES(?,?,?,0)", (chat, uid, name))
+    db.execute("UPDATE pts SET p=p+?, name=? WHERE chat=? AND uid=?", (n, name, chat, uid))
+    db.commit()
+
+def get_points(chat, uid):
+    r = db.execute("SELECT p FROM pts WHERE chat=? AND uid=?", (chat, uid)).fetchone()
+    return r[0] if r else 0
+
+def who(u):
+    return u.effective_user.first_name or "مجهول"
+
+WELCOME_TEXT = """👑 أهلاً وسهلاً بك في إمبراطورية مافيا 👑
+
+🔥 نورت عرش الإمبراطورية!
+
+🛡️ الحارس الذكي لحماية الجروبات:
+• مكافحة الروابط والسبام والاحتيال
+• تحذيرات وكتم وحظر تلقائي
+• سجل مخالفات لكل عضو + حق الاعتراض
+
+⚜️ مميزات البوت:
+• نظام تواصل مباشر مع الإدارة
+• ردود تلقائية
+• نقاط وترتيب وألعاب وتحديات
+• ذكاء اصطناعي وحماية للجروبات
+• قرآن وأذكار وشعر واقتباسات وختمة
+• تحميل أغاني وفيديو وأذان
+
+👑 صاحب الإمبراطورية: عمك مفيا الهولندي
+
+🔥 اختار من الأزرار وابدأ رحلتك!
+
+📩 تنبيه: رسائلك المرسلة للبوت في الخاص قد يطلع عليها مالك البوت للرد على استفساراتك."""
+
+AUTO_REPLIES = {
+    "السلام عليكم": ["وعليكم السلام ورحمة الله وبركاته 👑", "أهلاً بيك في إمبراطورية مافيا 🔥"],
+    "صباح الخير": ["صباح الفل والنور 🌹", "صباح الإمبراطورية 👑"],
+    "مساء الخير": ["مساء النور يا غالي 🔥"],
+    "ازيك": ["الحمد لله! نورت مافيا 👑", "تمام يا بطل، أخبارك إيه؟"],
+    "عامل ايه": ["أنا تمام ومستني أوامرك 👑"],
+    "اسمك ايه": ["أنا MAFIA BOT 👑"],
+    "مين صاحبك": ["صاحب الإمبراطورية هو عمك مفيا الهولندي 👑"],
+    "شكرا": ["العفو يا بطل ❤️", "تحت أمرك دايماً 👑"],
+    "مساعدة": ["اختار زر قائمة الأوامر أو تواصل مع الإدارة 📩"],
+    "باي": ["في أمان الله، نورتنا 👑"],
+}
+DEFAULT_REPLIES = ["وصلت رسالتك 👑 تحب أساعدك في إيه؟", "أنا معاك، وضّحلي طلبك 🔥",
+                   "نورت إمبراطورية مافيا! استخدم الأزرار أو اكتب طلبك.",
+                   "رسالتك وصلت، ولو محتاج الإدارة اكتب تفاصيل طلبك 📩"]
+
+KEYBOARD = ReplyKeyboardMarkup([
+    [KeyboardButton("👑 لوحة مافيا"), KeyboardButton("📋 قائمة الأوامر")],
+    [KeyboardButton("🛡️ الحماية والأمان"), KeyboardButton("🎮 الألعاب")],
+    [KeyboardButton("🏆 نقاطي"), KeyboardButton("🎵 الموسيقى")],
+    [KeyboardButton("📋 مخالفاتي واعتراضاتي"), KeyboardButton("📖 دليل الاستخدام")],
+    [KeyboardButton("📰 أخبار البوت"), KeyboardButton("➕ أضف البوت لمجموعتك")],
+    [KeyboardButton("👤 حسابي"), KeyboardButton("📞 الدعم")],
+    [KeyboardButton("📞 تواصل مع الإدارة"), KeyboardButton("ℹ️ معلومات البوت")],
+    [KeyboardButton("🌟 مزايا اخرى")],
+], resize_keyboard=True)
+
+def get_set(name, default="on"):
+    r = db.execute("SELECT value FROM gset WHERE name=?", (name,)).fetchone()
+    return r[0] if r else default
+
+def is_owner(u):
+    return bool(u.effective_user) and u.effective_user.id == OWNER_ID
+
+def register(us):
+    db.execute("INSERT OR IGNORE INTO users(user_id,name,username) VALUES(?,?,?)", (us.id, us.full_name, us.username))
+    db.execute("UPDATE users SET name=?, username=? WHERE user_id=?", (us.full_name, us.username, us.id))
+    db.commit()
+
+async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    us = u.effective_user
+    if u.effective_chat.type != "private":
+        return await u.message.reply_text("أهلاً " + who(u) + " 👋\nاكتب الاوامر عشان تشوف الأوامر.")
+    new = db.execute("SELECT 1 FROM users WHERE user_id=?", (us.id,)).fetchone() is None
+    register(us)
+
+    async def _send(fid):
+        if len(WELCOME_TEXT) <= 1024:
+            await u.message.reply_photo(fid, caption=WELCOME_TEXT, reply_markup=KEYBOARD)
+        else:
+            await u.message.reply_photo(fid)
+            await u.message.reply_text(WELCOME_TEXT, reply_markup=KEYBOARD)
+
+    sent = False
+    own = get_welcome_fid()
+    for fid in ([own] if own else []) + [None]:
+        if fid is None:
+            fid = await profile_photo(c)
+            if not fid:
+                break
+        try:
+            await _send(fid)
+            sent = True
+            break
+        except Exception as e:
+            logging.warning("Welcome photo error: %s", e)
+    if not sent and os.path.exists(WELCOME_PHOTO):
+        try:
+            with open(WELCOME_PHOTO, "rb") as f:
+                await u.message.reply_photo(f, caption=WELCOME_TEXT, reply_markup=KEYBOARD)
+            sent = True
+        except Exception as e:
+            logging.warning("Photo error: %s", e)
+    if not sent:
+        await u.message.reply_text(WELCOME_TEXT, reply_markup=KEYBOARD)
+    if new and us.id != OWNER_ID:
+        try:
+            await c.bot.send_message(OWNER_ID, "👤 مستخدم جديد دخل البوت\n\nالاسم: %s\nالمعرف: @%s\nID: %d" % (us.full_name, us.username or "لا يوجد", us.id))
+        except Exception:
+            pass
+
+async def myid(u, c):
+    await u.message.reply_text("🆔 ID الخاص بك: %d" % u.effective_user.id)
+
+async def relay_to_owner(u, c):
+    """يبعت رسالة العضو (أي نوع) للمالك، ويفتكر رسالة المالك عشان الرد."""
+    us, m = u.effective_user, u.message
+    register(us)
+    txt = m.text or m.caption or "[وسائط]"
+    db.execute("INSERT INTO messages(user_id,text) VALUES(?,?)", (us.id, txt[:3000]))
+    db.commit()
+    try:
+        await c.bot.send_message(OWNER_ID, "📩 رسالة جديدة\n\n👤 الاسم: %s\n🔗 المعرف: @%s\n🆔 ID: %d\n\n↩️ ردّ على الرسالة المنسوخة تحتها للرد على العضو." % (us.full_name, us.username or "لا يوجد", us.id))
+        cp = await c.bot.copy_message(OWNER_ID, m.chat.id, m.message_id)
+        db.execute("INSERT OR REPLACE INTO relay VALUES(?,?)", (cp.message_id, us.id))
+        db.commit()
+    except Exception as e:
+        logging.error("Relay error: %s", e)
+
+async def owner_reply(u, c):
+    """المالك بيرد على رسالة منسوخة -> الرد يوصل للعضو. بيرجع True لو اتعامل معاها."""
+    m = u.message
+    if not m.reply_to_message:
+        return False
+    r = db.execute("SELECT user_id FROM relay WHERE owner_msg=?", (m.reply_to_message.message_id,)).fetchone()
+    if not r:
+        return False
+    try:
+        await c.bot.copy_message(r[0], OWNER_ID, m.message_id)
+        await m.reply_text("✅ تم إرسال ردك للعضو.")
+    except Exception as e:
+        await m.reply_text("❌ تعذر إرسال الرد: %s" % e)
+    return True
+
+async def private_media(u, c):
+    if is_owner(u):
+        await owner_reply(u, c)
+    else:
+        await relay_to_owner(u, c)
+        await u.message.reply_text("وصلت رسالتك للإدارة 📩", reply_markup=KEYBOARD)
+
+def owner_only(fn):
+    async def w(u, c):
+        if is_owner(u) and u.effective_chat.type == "private":
+            return await fn(u, c)
+    return w
+
+@owner_only
+async def panel(u, c):
+    await u.message.reply_text("👑 لوحة تحكم المالك\n\n/stats - الإحصائيات\n/users - عدد المستخدمين\n"
+        "/broadcast نص - إعلان لكل المستخدمين\n/addreply كلمة | رد - إضافة رد تلقائي\n"
+        "/delreply كلمة - حذف رد\n/replies - الردود المخصصة")
+
+@owner_only
+async def stats(u, c):
+    n = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    k = db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    await u.message.reply_text("📊 إحصائيات\n\n👥 المستخدمون: %d\n👥 الجروبات المسجلة: %d\n📩 الرسائل المستلمة: %d\n🤖 الرد التلقائي: %s\n⚙️ حالة البوت: يعمل" % (n, db.execute("SELECT COUNT(*) FROM chats").fetchone()[0], k, get_set("autoreply")))
+
+@owner_only
+async def users_cmd(u, c):
+    await u.message.reply_text("👥 إجمالي المستخدمين: %d" % db.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+
+@owner_only
+async def addreply(u, c):
+    content = u.message.text.partition(" ")[2]
+    if "|" not in content:
+        return await u.message.reply_text("استخدم:\n/addreply كلمة | الرد")
+    k, a = [x.strip() for x in content.split("|", 1)]
+    if not k or not a:
+        return await u.message.reply_text("اكتب الكلمة والرد بشكل صحيح.")
+    db.execute("INSERT OR REPLACE INTO replies VALUES(?,?)", (k.lower(), a))
+    db.commit()
+    await u.message.reply_text("✅ تم حفظ الرد التلقائي.")
+
+@owner_only
+async def delreply(u, c):
+    k = u.message.text.partition(" ")[2].strip().lower()
+    if not k:
+        return await u.message.reply_text("استخدم /delreply كلمة")
+    db.execute("DELETE FROM replies WHERE keyword=?", (k,))
+    db.commit()
+    await u.message.reply_text("✅ تم حذف الرد.")
+
+@owner_only
+async def replies_cmd(u, c):
+    rows = db.execute("SELECT keyword,answer FROM replies").fetchall()
+    if not rows:
+        return await u.message.reply_text("لا توجد ردود مخصصة.")
+    await u.message.reply_text(("📋 الردود المخصصة:\n\n" + "\n\n".join("🔹 %s = %s" % r for r in rows))[:4000])
+
+@owner_only
+async def broadcast(u, c):
+    text = u.message.text.partition(" ")[2].strip()
+    if not text:
+        return await u.message.reply_text("استخدم:\n/broadcast نص الإعلان")
+    ids = db.execute("SELECT user_id FROM users").fetchall()
+    ok = bad = 0
+    st = await u.message.reply_text("📢 جاري الإرسال...")
+    for (uid,) in ids:
+        try:
+            await c.bot.send_message(uid, text)
+            ok += 1
+        except Exception:
+            bad += 1
+        await asyncio.sleep(0.04)
+    await st.edit_text("✅ انتهى الإرسال\n\nوصل: %d\nتعذر: %d" % (ok, bad))
+
+async def btn_home(u, c):
+    await u.message.reply_text("👑 أهلاً بك في لوحة مافيا\n\nإمبراطورية الخدمات والترفيه 🔥")
+
+async def btn_security(u, c):
+    await u.message.reply_text("🛡️ قسم الحماية\n\nضيف البوت في جروبك كأدمن (حذف رسائل + كتم + حظر)، واكتب في الجروب: حماية تشغيل.\n"
+        "أوامر الأدمن بالرد: تحذير، كتم، فك كتم، طرد، حظر، فك حظر.")
+
+async def btn_games(u, c):
+    await games_menu(u, c)
+
+async def btn_account(u, c):
+    us = u.effective_user
+    await u.message.reply_text("👤 ملفك الشخصي\n\nالاسم: %s\nالمعرف: @%s\nID: %d\nنقاطك: %d ⭐" % (us.full_name, us.username or "لا يوجد", us.id, get_points(u.effective_chat.id, us.id)))
+
+async def btn_contact(u, c):
+    await u.message.reply_text("📩 اكتب رسالتك هنا مباشرة وهتوصل لإدارة مافيا.\nتنبيه: مالك البوت بيشوف الرسائل دي عشان يرد عليك.")
+
+async def btn_about(u, c):
+    await u.message.reply_text("👑 MAFIA BOT\n\nبوت تواصل ونقاط وألعاب وحماية وذكاء اصطناعي.\nصاحب البوت: عمك مفيا الهولندي")
+
+async def help_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    await u.message.reply_text(
+        "الأوامر:\n"
+        "نقاطي (/points) - نقاطك\n"
+        "توب (/top) - أعلى 10 في الجروب\n"
+        "ايدي (/id) - رقمك\n\n"
+        "🎮 الألعاب:\n"
+        "يومي (/daily) - هدية كل 24 ساعة\n"
+        "عملة 10 (/flip) - صورة ولا كتابة (رهان)\n"
+        "زهر 10 (/dice) - زهر ضد البوت (رهان)\n"
+        "تخمين (/guess) - خمّن رقم من 1 لـ 20\n"
+        "سؤال (/quiz) - سؤال حساب سريع\n"
+        "تحويل 10 (/give) - ردّ على حد بالأمر ده عشان تديله نقاط\n\n"
+        "🎮 قسم الألعاب (كله بالكلام العادي، كسبان = نقاط وخسارة = ولا حاجة):\n"
+        "تخمين | حزورة | فوازير | كلمة السر | اكس او | حجرة ورقة مقص | نرد | اسرع رد\n"
+        "سؤال عام | عواصم | كرة قدم | معلومات دينية\n"
+        "من سيربح | تحدي (بالرد على عضو) | اعداء ولا اصحاب (بالرد على عضو)\n"
+        "ترتيب الألعاب - المتصدرين\n\n"
+        "🛡️ الحماية (للأدمن، بالرد على الرسالة):\n"
+        "تحذير (/warn) - 3 تحذيرات = حظر نهائي\n"
+        "كتم 10 (/mute) - كتم بالدقايق | فك كتم (/unmute)\n"
+        "طرد (/kick) | حظر (/ban) | فك حظر (/unban)\n"
+        "حماية تشغيل / حماية ايقاف (/protect) - مسح الروابط والسبام\n\n"
+        "🎵 الموسيقى (ملفات صوتية في الجروب):\n"
+        "شغل (/play) - ردّ على ملف صوتي | /queue /next /stopmusic\n"
+        "📜 قوانين (/rules)\n\n"
+        "🎧 تحميل وموسيقى:\n"
+        "شغل / تنزيل + اسم - أغنية | فيديو / تحميل + اسم - فيديو\n"
+        "تشغيل عشوائي | بحث + اسم | ميكس + اسم | اغاني\n"
+        "سوشيال + رابط (تيك توك / فيسبوك / انستجرام)\n"
+        "قران (أو قران 36) | تفعيل الاذان القاهرة | الغاء الاذان\n"
+        "بنج | سورس\n\n"
+        "🌟 محتوى:\n"
+        "اذكار | شعر | اقتباسات | قصص | قران (آية عشوائية بصوت)\n"
+        "ختمة + عدد الصفحات (متابعة ختمتك) | مزايا اخرى (قائمة)\n"
+        "هيدرات، جداريات، ميمز، ايدت، افتارات... (المالك يضيفها: ردّ على صورة بـ اضف + القسم)\n\n"
+        "🤖 الذكاء الاصطناعي:\n"
+        "اسأل سؤالك (/ai) - اسأل (أو ردّ على رسالة واكتب /ai)\n"
+        "في الخاص: أي رسالة بترد عليها بالذكاء الاصطناعي\n"
+        "في الجروب: نادي البوت باسمه أو ردّ على رسالة منه\n"
+        "ذكاء الجروب تشغيل / ايقاف (للمالك، جوه الجروب) - رد على أي رسالة\n\n"
+        "📋 المخالفات والاعتراض:\n"
+        "مخالفاتي - سجل مخالفاتك ورقم كل واحدة\n"
+        "اعتراض + سببك - طعن على آخر مخالفة (بيروح للمالك)\n"
+        "مخالفات (بالرد، للأدمن) - سجل العضو | مسح مخالفات\n"
+        "للمالك: الاعتراضات | قبول N | رفض N\n\n"
+        "⚙️ الجروب:\n"
+        "اعدادات القروب - عرض الاعدادات | اعدادات القروب روابط ايقاف\n"
+        "حذف التهيئات - تصفير اعدادات الجروب\n"
+        "تخصيص التقارير (للمالك) | حظر عام (للمالك)\n\n"
+        "📖 دليل الاستخدام | 📰 أخبار البوت | المساعدة والدعم\n\n"
+        "🖼 للمالك: ردّ على صورة بـ «صورة الترحيب» عشان تظهر مع /start\n"
+        "🧪 للمالك: «فحص الذكاء» بيجرب موديلات Gemini ويقول كل واحد شغال ولا لأ\n\n"
+        "كل رسالة في الجروب = نقطة")
+
+async def id_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    await u.message.reply_text("رقمك: %d\nرقم الشات: %d" % (u.effective_user.id, u.effective_chat.id))
+
+async def points(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    await u.message.reply_text("نقاطك: %d ⭐" % get_points(u.effective_chat.id, u.effective_user.id))
+
+async def top(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    rows = db.execute("SELECT name,p FROM pts WHERE chat=? ORDER BY p DESC LIMIT 10", (u.effective_chat.id,)).fetchall()
+    if not rows:
+        return await u.message.reply_text("لسه مفيش نقاط.")
+    medals = ["🥇", "🥈", "🥉"]
+    lines = ["%s %s - %d" % (medals[i] if i < 3 else str(i + 1) + ".", n, p) for i, (n, p) in enumerate(rows)]
+    await u.message.reply_text("🏆 الترتيب:\n" + "\n".join(lines))
+
+def parse_bet(u, c):
+    chat, uid = u.effective_chat.id, u.effective_user.id
+    try:
+        bet = int(c.args[0])
+    except Exception:
+        return None, "اكتب الرهان، مثال: /flip 10"
+    if bet <= 0:
+        return None, "الرهان لازم يكون أكبر من صفر."
+    if bet > get_points(chat, uid):
+        return None, "نقاطك مش كفاية. معاك %d." % get_points(chat, uid)
+    return bet, None
+
+async def daily(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    chat, uid = u.effective_chat.id, u.effective_user.id
+    r = db.execute("SELECT t FROM daily WHERE chat=? AND uid=?", (chat, uid)).fetchone()
+    now = int(time.time())
+    if r and now - r[0] < 86400:
+        left = 86400 - (now - r[0])
+        return await u.message.reply_text("استنى %d ساعة و %d دقيقة." % (left // 3600, left % 3600 // 60))
+    db.execute("INSERT OR REPLACE INTO daily VALUES(?,?,?)", (chat, uid, now))
+    add_points(chat, uid, who(u), 50)
+    await u.message.reply_text("🎁 خدت 50 نقطة! معاك دلوقتي %d." % get_points(chat, uid))
+
+async def flip(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    bet, err = parse_bet(u, c)
+    if err:
+        return await u.message.reply_text(err)
+    chat, uid = u.effective_chat.id, u.effective_user.id
+    if random.random() < 0.5:
+        add_points(chat, uid, who(u), bet)
+        await u.message.reply_text("🪙 كسبت! +%d. معاك %d." % (bet, get_points(chat, uid)))
+    else:
+        add_points(chat, uid, who(u), -bet)
+        await u.message.reply_text("🪙 خسرت! -%d. معاك %d." % (bet, get_points(chat, uid)))
+
+async def dice(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    bet, err = parse_bet(u, c)
+    if err:
+        return await u.message.reply_text(err)
+    chat, uid = u.effective_chat.id, u.effective_user.id
+    a, b = random.randint(1, 6), random.randint(1, 6)
+    if a > b:
+        add_points(chat, uid, who(u), bet); res = "كسبت +%d" % bet
+    elif a < b:
+        add_points(chat, uid, who(u), -bet); res = "خسرت -%d" % bet
+    else:
+        res = "تعادل"
+    await u.message.reply_text("🎲 انت: %d | البوت: %d\n%s. معاك %d." % (a, b, res, get_points(chat, uid)))
+
+async def guess(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    c.chat_data["guess"] = {"n": random.randint(1, 20), "tries": 4}
+    await u.message.reply_text("🔢 فكرت في رقم من 1 لـ 20. عندك 4 محاولات. اكتب رقم.")
+
+async def quiz(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    a, b = random.randint(2, 12), random.randint(2, 12)
+    op = random.choice(["+", "-", "x"])
+    ans = a + b if op == "+" else a - b if op == "-" else a * b
+    c.chat_data["quiz"] = {"ans": ans, "t": time.time()}
+    await u.message.reply_text("🧠 %d %s %d = ؟\nأول واحد يجاوب صح ياخد 10 نقاط (خلال 30 ثانية)." % (a, op, b))
+
+async def give(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    chat, uid = u.effective_chat.id, u.effective_user.id
+    rep = u.message.reply_to_message
+    if not rep or not rep.from_user or rep.from_user.is_bot or rep.from_user.id == uid:
+        return await u.message.reply_text("ردّ على رسالة شخص تاني واكتب /give 10")
+    bet, err = parse_bet(u, c)
+    if err:
+        return await u.message.reply_text(err.replace("/flip", "/give"))
+    add_points(chat, uid, who(u), -bet)
+    add_points(chat, rep.from_user.id, rep.from_user.first_name or "مجهول", bet)
+    await u.message.reply_text("تم تحويل %d نقطة إلى %s ✅" % (bet, rep.from_user.first_name))
+
+async def ai(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if not GEMINI_KEY:
+        return await u.message.reply_text("الذكاء الاصطناعي مش متفعّل (مفيش GEMINI_API_KEY).")
+    q = " ".join(c.args)
+    rep = u.message.reply_to_message
+    if rep and rep.text:
+        q = (q + "\n\n" if q else "") + rep.text
+    if not q.strip():
+        return await u.message.reply_text("اكتب سؤالك بعد الأمر. مثال: /ai يعني إيه بلوكتشين؟")
+    uid = u.effective_user.id
+    wait = 8 - (time.time() - last_ai.get(uid, 0))
+    if wait > 0:
+        return await u.message.reply_text("استنى %d ثواني." % (wait + 1))
+    last_ai[uid] = time.time()
+    await u.effective_chat.send_action("typing")
+    ans = await asyncio.get_running_loop().run_in_executor(None, gemini, q)
+    if ans.startswith("ERR:"):
+        logging.warning(ans)
+        if is_owner(u):
+            return await u.message.reply_text("⚠️ الذكاء الاصطناعي مش شغال: %s" % ans[4:][:300])
+        return await u.message.reply_text("الذكاء الاصطناعي مش بيرد دلوقتي. جرب بعد شوية.")
+    await u.message.reply_text(ans[:4000])
+
+
+# ---------------- النسخة 13: رد ذكي على أي رسالة ----------------
+AI_HIST = {}
+last_chat_ai = {}
+
+def ai_prompt(uid, text):
+    h = AI_HIST.get(uid) or []
+    if not h:
+        return text
+    lines = ["سياق المحادثة السابقة:"]
+    for role, t in h[-6:]:
+        lines.append(("المستخدم: " if role == "u" else "أنت: ") + t[:300])
+    lines.append("")
+    lines.append("رسالة المستخدم الجديدة: " + text)
+    return "\n".join(lines)
+
+def ai_remember(uid, text, ans):
+    h = AI_HIST.setdefault(uid, [])
+    h.append(("u", text[:400]))
+    h.append(("b", ans[:400]))
+    AI_HIST[uid] = h[-8:]
+
+async def ai_reply(u, c, text, quiet=False):
+    """يرد بالذكاء الاصطناعي. بيرجع True لو رد فعلاً."""
+    if not GEMINI_KEY:
+        if is_owner(u):
+            await u.message.reply_text("⚠️ الذكاء الاصطناعي مش شغال: مفيش GEMINI_API_KEY في إعدادات السيرفر")
+        return False
+    uid = u.effective_user.id
+    now = time.time()
+    if now - last_chat_ai.get(uid, 0) < 1.5:
+        return False
+    last_chat_ai[uid] = now
+    try:
+        await c.bot.send_chat_action(u.effective_chat.id, "typing")
+    except Exception:
+        pass
+    prompt = ai_prompt(uid, text)
+    try:
+        ans = await asyncio.get_running_loop().run_in_executor(None, gemini, prompt)
+    except Exception as e:
+        logging.warning("ai error: %s", e)
+        ans = "ERR:exception"
+    if not ans or ans.startswith("ERR:"):
+        detail = (ans or "مفيش رد")[4:][:300]
+        logging.warning("ai fail: %s", detail)
+        if is_owner(u):
+            await u.message.reply_text("⚠️ الذكاء الاصطناعي مش شغال: %s" % detail)
+        elif not quiet:
+            await u.message.reply_text("الذكاء الاصطناعي مش بيرد دلوقتي. جرب تاني بعد شوية.")
+        return False
+    ai_remember(uid, text, ans)
+    if is_owner(u) and LAST_AI.get("fallback"):
+        ans = ans + "\n\n_(ردّ بموديل الاحتياط %s — الموديلات الأساسية رجّعت خطأ)_" % LAST_AI.get("model")
+    for i in range(0, len(ans), 4000):
+        await u.message.reply_text(ans[i:i + 4000])
+    return True
+
+def bot_mentioned(u, c):
+    uname = (getattr(c.bot, "username", None) or "").lower()
+    m = u.message
+    txt = m.text or ""
+    if uname and ("@" + uname) in txt.lower():
+        return True
+    for e in (m.entities or []):
+        if e.type == "text_mention" and getattr(e, "user", None) is not None and e.user.id == c.bot.id:
+            return True
+        if e.type == "mention" and uname:
+            piece = txt[e.offset:e.offset + e.length].lower().lstrip("@")
+            if piece == uname:
+                return True
+    return False
+
+def strip_mention(text, c):
+    uname = getattr(c.bot, "username", None)
+    if uname:
+        text = re.sub(r"@" + re.escape(uname), " ", text, flags=re.I)
+    return " ".join(text.split())
+
+async def group_ai(u, c, txt):
+    """في الجروبات: بيرد لو البوت اتذكر أو رد على رسالة منه، أو لو المالك شغّل ذكاء الجروب."""
+    if not GEMINI_KEY:
+        return False
+    rep = u.message.reply_to_message
+    to_bot = bool(rep and rep.from_user and rep.from_user.id == c.bot.id)
+    if not (to_bot or cget(u.effective_chat.id, "group_ai", "off") == "on" or bot_mentioned(u, c)):
+        return False
+    q = strip_mention(txt, c)
+    if to_bot and getattr(rep, "text", None):
+        q = (q + "\n\n" if q else "") + rep.text[:1000]
+    if not q.strip():
+        return False
+    return await ai_reply(u, c, q)
+
+async def ai_check(u, c):
+    """فحص الذكاء الاصطناعي للمالك: كل موديل ونتيجته."""
+    if not is_owner(u):
+        return await u.message.reply_text("الأمر ده للمالك بس.")
+    if not GEMINI_KEY:
+        return await u.message.reply_text("⚠️ مفيش GEMINI_API_KEY في إعدادات السيرفر.")
+    st = await u.message.reply_text("🔎 بجرب الموديلات...")
+    lines = []
+    loop = asyncio.get_running_loop()
+    for m in MODELS + ([FALLBACK_MODEL] if FALLBACK_MODEL not in MODELS else []):
+        ok, out = await loop.run_in_executor(None, _gemini_call, m, "اكتب: تم")
+        lines.append(("✅ %s" % m) if ok else ("❌ %s: %s" % (m, out[:160])))
+    key_txt = "موجود (طول %d)" % len(GEMINI_KEY)
+    txt = "🧪 فحص الذكاء الاصطناعي\n\nالمفتاح: %s\n\n%s" % (key_txt, "\n\n".join(lines))
+    try:
+        await st.edit_text(txt[:4000])
+    except Exception:
+        await u.message.reply_text(txt[:4000])
+
+async def group_ai_toggle(u, c):
+    """المالك بس: ذكاء الجروب تشغيل / ايقاف (في الجروب نفسه)."""
+    if not is_owner(u):
+        return await u.message.reply_text("الأمر ده للمالك بس.")
+    if u.effective_chat.type == "private":
+        return await u.message.reply_text("الأمر ده جوه الجروب اللي عايز تشغّل فيه الذكاء.")
+    chat = u.effective_chat.id
+    words = (u.message.text or "").split()
+    val = words[-1] if words else ""
+    if val in ("تشغيل", "on"):
+        cset_set(chat, "group_ai", "on")
+        return await u.message.reply_text("🧠 ذكاء الجروب بقى شغال ✅\n\nالبوت هيرد على أي رسالة في الجروب. (المنشن والرد على رسالة البوت شغالين دايماً)\nللإيقاف: ذكاء الجروب ايقاف")
+    if val in ("ايقاف", "إيقاف", "off"):
+        cset_set(chat, "group_ai", "off")
+        return await u.message.reply_text("🧠 ذكاء الجروب بقى مقفول ❌\n\nالبوت هيرد بس لما تنادي عليه أو ترد على رسالة منه.")
+    st = "شغال ✅" if cget(chat, "group_ai", "off") == "on" else "مقفول ❌"
+    await u.message.reply_text("🧠 ذكاء الجروب: %s\n\nلتشغيله: ذكاء الجروب تشغيل\nلإيقافه: ذكاء الجروب ايقاف\n\nلما يكون شغال، البوت بيرد بالذكاء الاصطناعي على أي رسالة في الجروب." % st)
+
+
+# ---------------- حماية الجروب ----------------
+MAX_WARNS = 3
+LINK_RE = re.compile(r"(https?://|www\.|t\.me/|telegram\.me/|\b[a-z0-9-]+\.(com|net|org|io|me|xyz|info|ru|co)\b)", re.I)
+flood = {}
+
+def prot_on(chat):
+    r = db.execute("SELECT prot FROM settings WHERE chat=?", (chat,)).fetchone()
+    return bool(r and r[0])
+
+async def is_admin(u, c, uid):
+    try:
+        m = await c.bot.get_chat_member(u.effective_chat.id, uid)
+        return m.status in ("administrator", "creator")
+    except Exception:
+        return False
+
+def has_link(m):
+    for e in (m.entities or []) + (m.caption_entities or []):
+        if e.type in ("url", "text_link"):
+            return True
+    return bool(LINK_RE.search(m.text or m.caption or ""))
+
+def mention(user):
+    return user.first_name or "العضو"
+
+def locked():
+    return ChatPermissions(can_send_messages=False)
+
+def open_perms():
+    return ChatPermissions(can_send_messages=True, can_send_polls=True,
+                           can_send_other_messages=True, can_add_web_page_previews=True)
+
+def get_warns(chat, uid):
+    r = db.execute("SELECT n FROM warns WHERE chat=? AND uid=?", (chat, uid)).fetchone()
+    return r[0] if r else 0
+
+def set_warns(chat, uid, n):
+    db.execute("INSERT OR REPLACE INTO warns VALUES(?,?,?)", (chat, uid, n))
+    db.commit()
+
+async def mute_user(c, chat, uid, minutes):
+    until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes)
+    await c.bot.restrict_chat_member(chat, uid, locked(), until_date=until)
+
+async def give_warn(u, c, user, reason, vid=None):
+    chat = u.effective_chat.id
+    if vid is None:
+        vid = add_violation(chat, user.id, mention(user), reason, "تحذير")
+    n = get_warns(chat, user.id) + 1
+    if n >= MAX_WARNS:
+        set_warns(chat, user.id, 0)
+        try:
+            await c.bot.ban_chat_member(chat, user.id)
+            await c.bot.send_message(chat, "⛔ %s وصل %d تحذيرات (%s). تم حظره نهائياً.\n📋 مخالفة #%d — للطعن: اعتراض" % (mention(user), MAX_WARNS, reason, vid))
+        except Exception:
+            await c.bot.send_message(chat, "⚠️ %s وصل %d تحذيرات (%s) لكن معرفتش أحظره. اتأكد إن البوت أدمن.\n📋 مخالفة #%d" % (mention(user), MAX_WARNS, reason, vid))
+    else:
+        set_warns(chat, user.id, n)
+        await c.bot.send_message(chat, "⚠️ تحذير %d/%d لـ %s (%s).\n📋 مخالفة #%d — للطعن: اعتراض" % (n, MAX_WARNS, mention(user), reason, vid))
+
+async def guard(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    m, us = u.message, u.effective_user
+    if not m or not us or us.is_bot:
+        return
+    chat = u.effective_chat.id
+    if is_gbanned(us.id):
+        if await is_admin(u, c, us.id):
+            return
+        try:
+            await m.delete()
+        except Exception:
+            pass
+        try:
+            await c.bot.ban_chat_member(chat, us.id)
+        except Exception:
+            pass
+        await send_report(c, "⛔ حظر عام\n🏘 %s\n👤 %s\n🆔 %d" % (u.effective_chat.title or chat, who(u), us.id))
+        raise ApplicationHandlerStop
+    if not prot_on(chat):
+        return
+    text = m.text or m.caption or ""
+    link = has_link(m)
+    bad = action = None
+    if link and cget(chat, "antiscam") == "on" and SCAM_RE.search(text):
+        bad, action = "اشتباه احتيال (رابط + كلمات مشبوهة)", "حظر"
+    elif link and cget(chat, "antilink") == "on":
+        bad, action = "ممنوع الروابط", "تحذير"
+    elif cget(chat, "antispam") == "on":
+        now = time.time()
+        L = [t for t in flood.get((chat, us.id), []) if now - t < 8] + [now]
+        flood[(chat, us.id)] = L
+        key = (chat, us.id)
+        clean = text.strip()[:200]
+        same = lastmsg.get(key)
+        lastmsg[key] = clean
+        if len(L) > 5:
+            bad, action = "سبام (رسائل سريعة)", "كتم 5 دقايق"
+            flood[(chat, us.id)] = []
+        elif clean and same == clean:
+            bad, action = "تكرار نفس الرسالة", "كتم 5 دقايق"
+    if not bad or await is_admin(u, c, us.id):
+        return
+    try:
+        await m.delete()
+    except Exception:
+        pass
+    vid = add_violation(chat, us.id, who(u), bad, action)
+    await send_report(c, "🚨 مخالفة #%d\n🏘 %s\n👤 %s\n🆔 %d\n📌 %s\n⚖️ %s" % (vid, u.effective_chat.title or chat, who(u), us.id, bad, action))
+    if action == "كتم 5 دقايق":
+        try:
+            await mute_user(c, chat, us.id, 5)
+            await c.bot.send_message(chat, "🔇 %s اتكتم 5 دقايق بسبب %s.\n📋 مخالفة #%d — تقدر تعترض: اعتراض" % (mention(us), bad, vid))
+        except Exception:
+            pass
+    elif action == "حظر":
+        try:
+            await c.bot.ban_chat_member(chat, us.id)
+            await c.bot.send_message(chat, "⛔ %s اتحظر بسبب %s.\n📋 مخالفة #%d — للطعن: اعتراض" % (mention(us), bad, vid))
+        except Exception:
+            pass
+    else:
+        await give_warn(u, c, us, bad, vid)
+    raise ApplicationHandlerStop
+
+async def admin_target(u, c):
+    """يرجع (target_user) لو الأمر من أدمن وبالرد على شخص عادي، غير كده يرد برسالة ويرجع None."""
+    if u.effective_chat.type == "private":
+        await u.message.reply_text("الأمر ده للجروبات بس.")
+        return None
+    if not await is_admin(u, c, u.effective_user.id):
+        await u.message.reply_text("الأمر ده للأدمن بس.")
+        return None
+    rep = u.message.reply_to_message
+    if not rep or not rep.from_user:
+        await u.message.reply_text("ردّ على رسالة الشخص واكتب الأمر.")
+        return None
+    t = rep.from_user
+    if t.id == c.bot.id or await is_admin(u, c, t.id):
+        await u.message.reply_text("مينفعش مع الأدمن أو البوت.")
+        return None
+    return t
+
+async def warn_cmd(u, c):
+    t = await admin_target(u, c)
+    if t:
+        await give_warn(u, c, t, "من الأدمن")
+
+async def mute_cmd(u, c):
+    t = await admin_target(u, c)
+    if not t:
+        return
+    try:
+        mins = int(c.args[0]) if c.args else 60
+    except ValueError:
+        mins = 60
+    try:
+        await mute_user(c, u.effective_chat.id, t.id, max(1, mins))
+        await u.message.reply_text("🔇 تم كتم %s لمدة %d دقيقة." % (mention(t), max(1, mins)))
+    except Exception:
+        await u.message.reply_text("معرفتش أكتمه. اتأكد إن البوت أدمن وعنده صلاحية تقييد الأعضاء.")
+
+async def unmute_cmd(u, c):
+    t = await admin_target(u, c)
+    if not t:
+        return
+    try:
+        await c.bot.restrict_chat_member(u.effective_chat.id, t.id, open_perms())
+        set_warns(u.effective_chat.id, t.id, 0)
+        await u.message.reply_text("🔊 تم فك الكتم عن %s." % mention(t))
+    except Exception:
+        await u.message.reply_text("معرفتش أفك الكتم. اتأكد إن البوت أدمن.")
+
+async def kick_cmd(u, c):
+    t = await admin_target(u, c)
+    if not t:
+        return
+    try:
+        await c.bot.ban_chat_member(u.effective_chat.id, t.id)
+        await c.bot.unban_chat_member(u.effective_chat.id, t.id)
+        await u.message.reply_text("👢 تم طرد %s (يقدر يرجع بلينك)." % mention(t))
+    except Exception:
+        await u.message.reply_text("معرفتش أطرده. اتأكد إن البوت أدمن وعنده صلاحية الحظر.")
+
+async def ban_cmd(u, c):
+    t = await admin_target(u, c)
+    if not t:
+        return
+    try:
+        await c.bot.ban_chat_member(u.effective_chat.id, t.id)
+        await u.message.reply_text("⛔ تم حظر %s." % mention(t))
+    except Exception:
+        await u.message.reply_text("معرفتش أحظره. اتأكد إن البوت أدمن وعنده صلاحية الحظر.")
+
+async def unban_cmd(u, c):
+    if u.effective_chat.type == "private" or not await is_admin(u, c, u.effective_user.id):
+        return await u.message.reply_text("الأمر ده للأدمن بس في الجروب.")
+    if c.args and c.args[0].isdigit():
+        try:
+            await c.bot.unban_chat_member(u.effective_chat.id, int(c.args[0]), only_if_banned=True)
+            return await u.message.reply_text("✅ تم فك الحظر.")
+        except Exception:
+            return await u.message.reply_text("معرفتش أفك الحظر.")
+    rep = u.message.reply_to_message
+    if not rep or not rep.from_user:
+        return await u.message.reply_text("ردّ على رسالة قديمة للشخص واكتب الأمر.")
+    try:
+        await c.bot.unban_chat_member(u.effective_chat.id, rep.from_user.id, only_if_banned=True)
+        await u.message.reply_text("✅ تم فك الحظر عن %s." % mention(rep.from_user))
+    except Exception:
+        await u.message.reply_text("معرفتش أفك الحظر.")
+
+async def protect_cmd(u, c):
+    chat = u.effective_chat.id
+    if u.effective_chat.type == "private":
+        return await u.message.reply_text("الحماية للجروبات بس.")
+    arg = (c.args[0] if c.args else "").lower()
+    if arg not in ("تشغيل", "on", "ايقاف", "إيقاف", "off"):
+        st = "شغالة ✅" if prot_on(chat) else "مقفولة ❌"
+        return await u.message.reply_text("الحماية دلوقتي: %s\nلتغييرها (للأدمن): حماية تشغيل / حماية ايقاف" % st)
+    if not await is_admin(u, c, u.effective_user.id):
+        return await u.message.reply_text("الأمر ده للأدمن بس.")
+    on = arg in ("تشغيل", "on")
+    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (chat, 1 if on else 0))
+    db.commit()
+    await u.message.reply_text("🛡️ الحماية اتشغلت: بتمسح الروابط والسبام وتحذّر. لازم البوت يكون أدمن." if on else "🛡️ الحماية اتقفلت.")
+
+# ---------------- النسخة 12: سجل مخالفات + اعتراضات + اعدادات الجروب + تقارير + حظر عام ----------------
+SCAM_RE = re.compile(r"(ربح سريع|ارباح مضمونة|أرباح مضمونة|استثمار مضمون|عملة رقمية|كريبتو|بيتكوين|جيف ?اواي|جيفاوي|هدية مجانية|تحويل فودافون|فودافون كاش|بيع حساب|شراء اعضاء|زيادة متابعين|توظيف اونلاين|شغل من البيت|اضغط على الرابط|اربح من الانترنت|ربح من الانترنت)", re.I)
+lastmsg = {}
+
+def cget(chat, name, default="on"):
+    r = db.execute("SELECT value FROM cset WHERE chat=? AND name=?", (chat, name)).fetchone()
+    return r[0] if r else default
+
+def cset_set(chat, name, value):
+    db.execute("INSERT OR REPLACE INTO cset VALUES(?,?,?)", (chat, name, value))
+    db.commit()
+
+def add_violation(chat, uid, name, reason, action):
+    db.execute("INSERT INTO violations(chat,uid,name,reason,action) VALUES(?,?,?,?,?)", (chat, uid, name, reason, action))
+    db.commit()
+    return db.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+def is_gbanned(uid):
+    return db.execute("SELECT 1 FROM gban WHERE uid=?", (uid,)).fetchone() is not None
+
+def reports_chat():
+    v = get_set("reports_chat", "")
+    try:
+        return int(v) if v else None
+    except ValueError:
+        return None
+
+async def send_report(c, text):
+    rc = reports_chat()
+    if not rc:
+        return False
+    try:
+        await c.bot.send_message(rc, text)
+        return True
+    except Exception as e:
+        logging.warning("report error: %s", e)
+        return False
+
+async def notify(c, uid, text):
+    try:
+        await c.bot.send_message(uid, text)
+        return True
+    except Exception:
+        return False
+
+def fmt_ts(ts):
+    return (ts or "")[:16]
+
+def group_name(chat):
+    r = db.execute("SELECT title FROM chats WHERE id=?", (chat,)).fetchone()
+    return (r[0] if r and r[0] else "جروب " + str(chat))
+
+def owner_any(fn):
+    async def w(u, c):
+        if is_owner(u):
+            return await fn(u, c)
+        await u.message.reply_text("الأمر ده للمالك بس.")
+    return w
+
+# ---------- سجل المخالفات ----------
+async def my_violations(u, c):
+    us = u.effective_user
+    rows = db.execute("SELECT id,chat,reason,action,ts FROM violations WHERE uid=? ORDER BY id DESC LIMIT 15", (us.id,)).fetchall()
+    total = db.execute("SELECT COUNT(*) FROM violations WHERE uid=?", (us.id,)).fetchone()[0]
+    if not rows:
+        return await u.message.reply_text("✅ مفيش عندك أي مخالفات مسجلة. حافظ على كده 👌")
+    lines = []
+    for vid, chat, reason, action, ts in rows:
+        st = db.execute("SELECT status FROM appeals WHERE vid=?", (vid,)).fetchone()
+        tag = (" — اعتراضك: " + st[0]) if st else ""
+        lines.append("🔹 #%d • %s\n   %s | %s\n   %s%s" % (vid, group_name(chat), reason, action, fmt_ts(ts), tag))
+    txt = "📋 مخالفاتي\n\nإجمالي المخالفات: %d\n\n%s\n\nللطعن على آخر مخالفة: اكتب «اعتراض» + سببك." % (total, "\n\n".join(lines))
+    if u.effective_chat.type != "private":
+        if await notify(c, us.id, txt[:4000]):
+            return await u.message.reply_text("📋 بعتلك سجل مخالفاتك في الخاص يا %s." % who(u))
+        return await u.message.reply_text("📋 عندك %d مخالفة مسجلة. افتح البوت في الخاص واكتب «مخالفاتي» للتفاصيل." % total)
+    await u.message.reply_text(txt[:4000])
+
+async def violations_cmd(u, c):
+    if u.effective_chat.type == "private":
+        return await u.message.reply_text("في الجروب بالرد على العضو، أو اكتب «مخالفاتي» هنا في الخاص.")
+    if not (is_owner(u) or await is_admin(u, c, u.effective_user.id)):
+        return await u.message.reply_text("الأمر ده للأدمن بس.")
+    rep = u.message.reply_to_message
+    if not rep or not rep.from_user:
+        return await u.message.reply_text("ردّ على رسالة العضو واكتب: مخالفات")
+    t = rep.from_user
+    rows = db.execute("SELECT id,reason,action,ts FROM violations WHERE uid=? AND chat=? ORDER BY id DESC LIMIT 15", (t.id, u.effective_chat.id)).fetchall()
+    n = get_warns(u.effective_chat.id, t.id)
+    head = "📋 مخالفات %s\n\nالتحذيرات الحالية: %d/%d\n\n" % (mention(t), n, MAX_WARNS)
+    if not rows:
+        return await u.message.reply_text(head + "✅ مفيش مخالفات مسجلة.")
+    lines = ["🔹 #%d — %s | %s (%s)" % (vid, reason, action, fmt_ts(ts)) for vid, reason, action, ts in rows]
+    await u.message.reply_text((head + "\n".join(lines))[:4000])
+
+async def clear_violations(u, c):
+    if u.effective_chat.type == "private":
+        return await u.message.reply_text("الأمر ده جوه الجروب بالرد على العضو.")
+    if not (is_owner(u) or await is_admin(u, c, u.effective_user.id)):
+        return await u.message.reply_text("الأمر ده للأدمن بس.")
+    rep = u.message.reply_to_message
+    if not rep or not rep.from_user:
+        return await u.message.reply_text("ردّ على رسالة العضو واكتب: مسح مخالفات")
+    t = rep.from_user
+    db.execute("DELETE FROM violations WHERE uid=? AND chat=?", (t.id, u.effective_chat.id))
+    set_warns(u.effective_chat.id, t.id, 0)
+    db.commit()
+    await u.message.reply_text("🧹 تم مسح مخالفات %s وتصفير التحذيرات." % mention(t))
+
+# ---------- الاعتراضات ----------
+async def appeal_cmd(u, c):
+    us = u.effective_user
+    reason = u.message.text.partition(" ")[2].strip()
+    last = db.execute("SELECT id,chat,reason FROM violations WHERE uid=? ORDER BY id DESC LIMIT 1", (us.id,)).fetchone()
+    if not last:
+        return await u.message.reply_text("مفيش عندك مخالفة تعترض عليها ✅")
+    vid, vchat, vreason = last
+    if db.execute("SELECT 1 FROM appeals WHERE vid=? AND status='جديد'", (vid,)).fetchone():
+        return await u.message.reply_text("عندك اعتراض مفتوح على المخالفة #%d، مستني رد الإدارة." % vid)
+    if not reason:
+        return await u.message.reply_text("اكتب سبب الاعتراض بعد الكلمة.\nمثال: اعتراض كنت برد على حد ومش بعت رابط")
+    db.execute("INSERT INTO appeals(uid,name,chat,vid,text) VALUES(?,?,?,?,?)", (us.id, us.full_name, vchat, vid, reason[:500]))
+    db.commit()
+    aid = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+    await u.message.reply_text("✋ تم تسجيل اعتراضك رقم #%d على المخالفة #%d.\nهيوصل للإدارة وهترد عليك." % (aid, vid))
+    note = ("✋ اعتراض جديد #%d\n\n👤 %s\n🆔 %d\n🏷 @%s\n🏘 %s\n\n📌 المخالفة #%d: %s\n💬 السبب: %s\n\nللرد: قبول %d أو رفض %d"
+            % (aid, us.full_name, us.id, us.username or "لا يوجد", group_name(vchat), vid, vreason, reason[:500], aid, aid))
+    ok = await notify(c, OWNER_ID, note)
+    ok2 = await send_report(c, note)
+    if not ok and not ok2:
+        await u.message.reply_text("⚠️ معرفتش أوصل الاعتراض للمالك من هنا. اكتبه في الخاص مباشرة.")
+
+@owner_any
+async def appeals_cmd(u, c):
+    rows = db.execute("SELECT id,uid,name,vid,text,status,ts FROM appeals ORDER BY id DESC LIMIT 15").fetchall()
+    if not rows:
+        return await u.message.reply_text("مفيش اعتراضات لسه.")
+    lines = ["🔹 #%d — %s (%s) — %s\n   %s" % (aid, name, status, fmt_ts(ts), (txt or "")[:120]) for aid, uid, name, vid, txt, status, ts in rows]
+    await u.message.reply_text(("✋ الاعتراضات\n\n" + "\n\n".join(lines))[:4000])
+
+@owner_any
+async def accept_appeal(u, c):
+    aid = (c.args[0] if c.args else "")
+    if not aid.isdigit():
+        return await u.message.reply_text("استخدم: قبول رقم_الاعتراض")
+    r = db.execute("SELECT uid,chat,vid,status FROM appeals WHERE id=?", (int(aid),)).fetchone()
+    if not r:
+        return await u.message.reply_text("مفيش اعتراض بالرقم ده.")
+    uid, chat, vid, status = r
+    if status != "جديد":
+        return await u.message.reply_text("الاعتراض ده اتحسم قبل كده (%s)." % status)
+    db.execute("UPDATE appeals SET status='مقبول' WHERE id=?", (int(aid),))
+    db.execute("DELETE FROM violations WHERE id=?", (vid,))
+    db.commit()
+    set_warns(chat, uid, 0)
+    try:
+        await c.bot.unban_chat_member(chat, uid, only_if_banned=True)
+    except Exception:
+        pass
+    try:
+        await c.bot.restrict_chat_member(chat, uid, open_perms())
+    except Exception:
+        pass
+    await u.message.reply_text("✅ تم قبول الاعتراض #%s ومسح المخالفة #%d." % (aid, vid))
+    ok = await notify(c, uid, "✅ تم قبول اعتراضك #%s على المخالفة #%d ومسحها." % (aid, vid))
+    await send_report(c, "✅ اعتراض #%s مقبول — %s" % (aid, "اتبلغ العضو" if ok else "معرفتش أبلغ العضو في الخاص"))
+
+@owner_any
+async def reject_appeal(u, c):
+    if not c.args or not c.args[0].isdigit():
+        return await u.message.reply_text("استخدم: رفض رقم_الاعتراض [سبب]")
+    aid = int(c.args[0])
+    reason = " ".join(c.args[1:]).strip() or "مفيش سبب مقنع"
+    r = db.execute("SELECT uid,vid,status FROM appeals WHERE id=?", (aid,)).fetchone()
+    if not r:
+        return await u.message.reply_text("مفيش اعتراض بالرقم ده.")
+    uid, vid, status = r
+    if status != "جديد":
+        return await u.message.reply_text("الاعتراض ده اتحسم قبل كده (%s)." % status)
+    db.execute("UPDATE appeals SET status='مرفوض' WHERE id=?", (aid,))
+    db.commit()
+    await u.message.reply_text("❌ تم رفض الاعتراض #%d." % aid)
+    ok = await notify(c, uid, "❌ تم رفض اعتراضك #%d على المخالفة #%d.\nالسبب: %s" % (aid, vid, reason))
+    if not ok:
+        await send_report(c, "❌ اعتراض #%d مرفوض (معرفتش أبلغ العضو في الخاص)." % aid)
+
+# ---------- دليل الاستخدام ----------
+GUIDE_KB = ReplyKeyboardMarkup([[KeyboardButton("دليل الحماية"), KeyboardButton("دليل الأوامر")],
+                                [KeyboardButton("دليل المحتوى"), KeyboardButton("دليل التحميل")],
+                                [KeyboardButton("دليل المخالفات"), KeyboardButton("الرجوع")]], resize_keyboard=True)
+
+GUIDE_TEXTS = {
+    "دليل الحماية": "🛡️ دليل الحماية\n\n1- ضيف البوت في الجروب وخليه أدمن (حذف رسائل + حظر + تقييد).\n2- اكتب في الجروب: حماية تشغيل\n3- من «اعدادات القروب» تقدر تقفل/تشغّل: الروابط، السبام، الاحتيال، الترحيب.\n4- كل مخالفة بتتسجل برقم، والعضو يقدر يعترض عليها.\n5- للمالك: «تخصيص التقارير» في أي جروب عشان كل التقارير تروح هناك.",
+    "دليل الأوامر": "📋 دليل الأوامر\n\nعام: نقاطي، توب، ايدي، الاوامر\nألعاب: يومي، عملة 10، زهر 10، تخمين، سؤال، تحويل 10\nذكاء اصطناعي: اسأل + سؤالك\nأدمن (بالرد): تحذير، كتم 10، فك كتم، طرد، حظر، فك حظر، مخالفات، مسح مخالفات\nحماية تشغيل / حماية ايقاف\nموسيقى: شغل (بالرد على ملف صوتي)، /queue /next /stopmusic\nجروب: قوانين، اعدادات القروب، حذف التهيئات",
+    "دليل المحتوى": "🌟 دليل المحتوى\n\nقران = آية عشوائية بصوت | السور = قائمة السور\nاذكار، شعر، اقتباسات، قصص\nالختمه = متابعة ختمتك (ختمة + عدد الصفحات)\nمزايا اخرى = كل الأقسام (هيدرات، جداريات، ميمز، ايدت، قيفات، افتارات)\nاطربني = أغنية عشوائية",
+    "دليل التحميل": "🎧 دليل التحميل\n\nشغل / تنزيل + اسم الأغنية\nفيديو / تحميل + اسم الفيديو\nبحث + كلمة | ميكس + كلمة | تشغيل عشوائي\nسوشيال + رابط (تيك توك / فيسبوك / انستجرام)\n\n⚠️ التحميل بيشتغل من سيرفر البوت، وبعض المواقع بتمنعه أو بتحتاج تسجيل دخول.",
+    "دليل المخالفات": "📋 دليل المخالفات\n\n• مخالفاتي — كل مخالفاتك في كل الجروبات ورقم كل واحدة.\n• اعتراض + سببك — طعن على آخر مخالفة، بيروح للمالك.\n• للمالك: الاعتراضات، قبول N، رفض N.\n• للأدمن: مخالفات (بالرد) — سجل العضو في الجروب.\n• 3 تحذيرات = حظر نهائي، والمخالفة بتتسجل قبل الحظر.",
+}
+
+async def guide_cmd(u, c):
+    if u.effective_chat.type == "private":
+        await u.message.reply_text("📖 دليل الاستخدام\n\nاختار القسم 👇", reply_markup=GUIDE_KB)
+    else:
+        await u.message.reply_text("📖 دليل الاستخدام\n\n" + "\n\n".join(GUIDE_TEXTS.values())[:3500])
+
+async def guide_section(u, c):
+    txt = GUIDE_TEXTS.get(u.message.text.strip())
+    if not txt:
+        return
+    if u.effective_chat.type == "private":
+        await u.message.reply_text(txt, reply_markup=GUIDE_KB)
+    else:
+        await u.message.reply_text(txt)
+
+# ---------- أخبار البوت ----------
+NEWS_SEED = [
+    "v17 — قسم ألعاب كبير: تخمين، حزورة، فوازير، كلمة السر، اكس او، حجرة ورقة مقص، نرد، اسرع رد، سؤال عام، عواصم، كرة قدم، معلومات دينية، من سيربح، تحدي، اعداء ولا اصحاب",
+    "v16 — تشخيص الذكاء الاصطناعي للمالك (رسالة خطأ مفصلة + موديل احتياطي gemini-2.0-flash) وصورة الترحيب بقت متسامحة في الكتابة",
+    "v15 — ذكاء الجروب: المالك يقدر يخلي البوت يرد على أي رسالة في جروب معين (مقفول افتراضياً)",
+    "v14 — رسالة الترحيب بتيجي مع صورة: صورة المالك أو صورة بروفايل البوت",
+    "v13 — البوت بيرد بالذكاء الاصطناعي على أي رسالة في الخاص، وفي الجروب لما تنادي عليه أو ترد على رسالة منه",
+    "v12 — سجل مخالفات لكل عضو + اعتراضات (اعتراض / قبول / رفض) + دليل استخدام + اعدادات الجروب + قروب تقارير + حظر عام",
+    "v11 — مزايا أخرى: قران بصوت، اذكار، شعر، اقتباسات، قصص، ختمة، أقسام صور",
+    "v10 — إخفاء التوكن من اللوج + إصلاح تشغيل الأذان",
+    "v9 — تحميل أغاني وفيديو، بحث، قرآن، أذان، بنج",
+    "v8 — 3 تحذيرات = حظر نهائي",
+    "v7 — موسيقى في الجروب، قوانين، ترحيب، ردود تلقائية",
+]
+
+async def news_cmd(u, c):
+    rows = db.execute("SELECT text,ts FROM news ORDER BY id DESC LIMIT 10").fetchall()
+    lines = ["📰 أخبار البوت", ""]
+    lines += ["🆕 " + t for t, ts in rows]
+    if rows:
+        lines.append("")
+    lines += ["• " + t for t in NEWS_SEED]
+    lines += ["", "للمالك: /addnews نص — لإضافة خبر جديد"]
+    await u.message.reply_text(("\n".join(lines))[:4000])
+
+@owner_any
+async def addnews_cmd(u, c):
+    text = u.message.text.partition(" ")[2].strip()
+    if not text:
+        return await u.message.reply_text("استخدم: /addnews نص الخبر")
+    db.execute("INSERT INTO news(text) VALUES(?)", (text[:500],))
+    db.commit()
+    await u.message.reply_text("✅ اتضاف الخبر.")
+
+# ---------- اعدادات الجروب ----------
+SET_KEYS = {"روابط": "antilink", "سبام": "antispam", "احتيال": "antiscam", "ترحيب": "welcome"}
+SET_LABELS = {"antilink": "🔗 مكافحة الروابط", "antispam": "🌊 مكافحة السبام", "antiscam": "🎭 مكافحة الاحتيال", "welcome": "👋 الترحيب"}
+
+def state_txt(v):
+    return "شغال ✅" if v == "on" else "مقفول ❌"
+
+async def settings_cmd(u, c):
+    chat = u.effective_chat.id
+    if u.effective_chat.type == "private":
+        return await u.message.reply_text("افتح الأمر ده جوه الجروب عشان تشوف اعداداته.")
+    args = c.args or []
+    if args:
+        if not (is_owner(u) or await is_admin(u, c, u.effective_user.id)):
+            return await u.message.reply_text("التعديل للأدمن بس.")
+        if len(args) < 2:
+            return await u.message.reply_text("اكتب: اعدادات القروب + الاسم + تشغيل/ايقاف\nمثال: اعدادات القروب روابط ايقاف")
+        key, val = args[0], args[1]
+        if val not in ("تشغيل", "on", "ايقاف", "إيقاف", "off"):
+            return await u.message.reply_text("اكتب تشغيل أو ايقاف.")
+        on = val in ("تشغيل", "on")
+        if key == "حماية":
+            db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (chat, 1 if on else 0))
+            db.commit()
+        elif key in SET_KEYS:
+            cset_set(chat, SET_KEYS[key], "on" if on else "off")
+        else:
+            return await u.message.reply_text("الاعدادات المتاحة: حماية، روابط، سبام، احتيال، ترحيب")
+        return await u.message.reply_text("✅ تم تحديث «%s» لـ %s." % (key, "تشغيل" if on else "ايقاف"))
+    rc = reports_chat()
+    txt = ("⚙️ اعدادات القروب\n\n🛡️ الحماية: %s\n%s\n\n📊 قروب التقارير: %s\n🧠 ذكاء الجروب: %s\n\n"
+           "للتغيير (للأدمن):\nاعدادات القروب حماية ايقاف\nاعدادات القروب روابط تشغيل\n"
+           "المتاح: حماية، روابط، سبام، احتيال، ترحيب" % (
+               "شغالة ✅" if prot_on(chat) else "مقفولة ❌",
+               "\n".join("%s: %s" % (SET_LABELS[k], state_txt(cget(chat, k))) for k in SET_KEYS.values()),
+               ("محدد ✅" if rc else "مش محدد ❌"),
+               ("شغال ✅" if cget(chat, "group_ai", "off") == "on" else "مقفول ❌")))
+    await u.message.reply_text(txt)
+
+async def clear_settings(u, c):
+    if u.effective_chat.type == "private":
+        return await u.message.reply_text("الأمر ده جوه الجروب.")
+    if not (is_owner(u) or await is_admin(u, c, u.effective_user.id)):
+        return await u.message.reply_text("الأمر ده للأدمن بس.")
+    chat = u.effective_chat.id
+    if "تأكيد" not in (u.message.text or ""):
+        return await u.message.reply_text("⚠️ ده هيمسح اعدادات الحماية والتحذيرات وسجل المخالفات للجروب (المحتوى والصور مش هيتأثروا).\nللتأكيد اكتب: حذف التهيئات تأكيد")
+    db.execute("DELETE FROM settings WHERE chat=?", (chat,))
+    db.execute("DELETE FROM cset WHERE chat=?", (chat,))
+    db.execute("DELETE FROM warns WHERE chat=?", (chat,))
+    db.execute("DELETE FROM violations WHERE chat=?", (chat,))
+    db.commit()
+    await u.message.reply_text("🧹 تم حذف التهيئات. الحماية مقفولة دلوقتي — شغّلها من: اعدادات القروب حماية تشغيل")
+
+# ---------- قروب التقارير ----------
+async def reports_setup(u, c):
+    if not is_owner(u):
+        return await u.message.reply_text("الأمر ده للمالك بس.")
+    if u.effective_chat.type == "private":
+        rc = reports_chat()
+        return await u.message.reply_text("📊 قروب التقارير الحالي: %s\n\nلتحديده: ضيف البوت في الجروب اللي عايزه واكتب هناك «تخصيص التقارير»." % (rc or "مش محدد"))
+    db.execute("INSERT OR REPLACE INTO gset VALUES('reports_chat',?)", (str(u.effective_chat.id),))
+    db.commit()
+    await u.message.reply_text("✅ الجروب ده بقى قروب التقارير. المخالفات والاعتراضات هتوصله.")
+
+async def reports_off(u, c):
+    if not is_owner(u):
+        return await u.message.reply_text("الأمر ده للمالك بس.")
+    db.execute("DELETE FROM gset WHERE name='reports_chat'")
+    db.commit()
+    await u.message.reply_text("✅ اتلغى قروب التقارير.")
+
+# ---------- الحظر العام ----------
+def _fake_user(uid):
+    class _T:
+        pass
+    t = _T()
+    t.id = int(uid)
+    t.first_name = "عضو " + str(uid)
+    t.username = None
+    return t
+
+async def gban_cmd(u, c):
+    if not is_owner(u):
+        return await u.message.reply_text("الأمر ده للمالك بس.")
+    t = None
+    rep = u.message.reply_to_message
+    if rep and rep.from_user:
+        t = rep.from_user
+    elif c.args and c.args[0].isdigit():
+        t = _fake_user(c.args[0])
+    if not t:
+        return await u.message.reply_text("ردّ على رسالة العضو واكتب: حظر عام")
+    db.execute("INSERT OR REPLACE INTO gban VALUES(?,?,CURRENT_TIMESTAMP)", (t.id, mention(t)))
+    db.commit()
+    ok = 0
+    for (ch,) in db.execute("SELECT id FROM chats").fetchall():
+        try:
+            await c.bot.ban_chat_member(ch, t.id)
+            ok += 1
+        except Exception:
+            pass
+    await u.message.reply_text("⛔ %s اتحظر من قروبات البوت (نجح في %d جروب)." % (mention(t), ok))
+    await send_report(c, "⛔ حظر عام: %s (ID %d)" % (mention(t), t.id))
+
+async def gunban_cmd(u, c):
+    if not is_owner(u):
+        return await u.message.reply_text("الأمر ده للمالك بس.")
+    t = None
+    rep = u.message.reply_to_message
+    if rep and rep.from_user:
+        t = rep.from_user
+    elif c.args and c.args[0].isdigit():
+        t = _fake_user(c.args[0])
+    if not t:
+        return await u.message.reply_text("ردّ على رسالة العضو واكتب: رفع الحظر العام")
+    db.execute("DELETE FROM gban WHERE uid=?", (t.id,))
+    db.commit()
+    for (ch,) in db.execute("SELECT id FROM chats").fetchall():
+        try:
+            await c.bot.unban_chat_member(ch, t.id, only_if_banned=True)
+        except Exception:
+            pass
+    await u.message.reply_text("✅ تم رفع الحظر العام عن %s." % mention(t))
+
+# ---------- الدعم وإضافة البوت ----------
+async def support_cmd(u, c):
+    await u.message.reply_text("🤝 المساعدة والدعم\n\n• دليل الاستخدام: اكتب «دليل الاستخدام»\n• مخالفاتك وحق الاعتراض: «مخالفاتي»\n• رسالة للإدارة: اكتبها هنا في الخاص وهتوصل للمالك\n• أوامر الجروب: «الاوامر»")
+
+async def add_to_group(u, c):
+    uname = getattr(c.bot, "username", None) or ""
+    link = ("https://t.me/%s?startgroup=true" % uname) if uname else "من بيانات البوت في تيليجرام"
+    await u.message.reply_text("➕ أضف البوت إلى مجموعتك\n\n1- افتح اللينك: %s\n2- اختار الجروب\n3- خلي البوت أدمن (حذف رسائل + حظر + تقييد)\n4- في الجروب اكتب: حماية تشغيل" % link, disable_web_page_preview=True)
+
+# ---------------- النسخة 17: قسم الألعاب ----------------
+AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+def norm_ans(t):
+    t = (t or "").strip().lower().translate(AR_DIGITS)
+    t = re.sub(r"[\u064B-\u0652\u0640]", "", t)
+    for a, b in (("ة", "ه"), ("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ى", "ي"), ("ئ", "ي"), ("ؤ", "و")):
+        t = t.replace(a, b)
+    t = re.sub(r"[^\w\u0600-\u06FF ]", " ", t)
+    return " ".join(t.split())
+
+Q_GENERAL = [
+    ("ايه أطول نهر في العالم؟", ["النيل", "نهر النيل"]),
+    ("كام يوم في السنة الميلادية؟", ["365", "٣٦٥"]),
+    ("ايه أكبر كوكب في المجموعة الشمسية؟", ["المشتري", "مشتري"]),
+    ("ايه أسرع حيوان بري في العالم؟", ["الفهد", "فهد"]),
+    ("ايه أكبر محيط في العالم؟", ["الهادي", "المحيط الهادي", "هادي"]),
+    ("مين اللي اخترع المصباح الكهربائي؟", ["اديسون", "توماس اديسون", "إديسون"]),
+    ("كام قارة في العالم؟", ["7", "سبعة"]),
+    ("ايه أكبر صحراء في العالم؟", ["الصحراء الكبرى", "الكبرى"]),
+    ("ايه أطول جبل في العالم؟", ["ايفرست", "إيفرست", "قمة ايفرست"]),
+    ("ايه اللغة الرسمية في البرازيل؟", ["البرتغالية", "برتغالي"]),
+    ("ايه أكبر دولة عربية من حيث المساحة؟", ["الجزائر"]),
+    ("ايه العضو اللي بيضخ الدم في الجسم؟", ["القلب", "قلب"]),
+    ("كام لتر في المتر المكعب؟", ["1000", "الف"]),
+    ("ايه أكبر حيوان على الأرض؟", ["الحوت الأزرق", "الحوت"]),
+    ("ايه الكوكب الأحمر؟", ["المريخ", "مريخ"]),
+    ("كام لون في قوس قزح؟", ["7", "سبعة"]),
+    ("ايه أعمق محيط في العالم؟", ["الهادي", "المحيط الهادي"]),
+    ("مين اللي رسم الموناليزا؟", ["دافنشي", "ليوناردو دافنشي"]),
+    ("ايه أسرع وسيلة مواصلات؟", ["الطيارة", "الطائرة"]),
+    ("كام ثانية في الدقيقة؟", ["60", "ستين"]),
+]
+
+Q_CAPITALS = [
+    ("ايه عاصمة فرنسا؟", ["باريس"]),
+    ("ايه عاصمة مصر؟", ["القاهرة", "القاهره"]),
+    ("ايه عاصمة السعودية؟", ["الرياض"]),
+    ("ايه عاصمة المغرب؟", ["الرباط"]),
+    ("ايه عاصمة الجزائر؟", ["الجزائر", "الجزائر العاصمة"]),
+    ("ايه عاصمة تونس؟", ["تونس"]),
+    ("ايه عاصمة ليبيا؟", ["طرابلس"]),
+    ("ايه عاصمة السودان؟", ["الخرطوم"]),
+    ("ايه عاصمة الأردن؟", ["عمان", "عمّان"]),
+    ("ايه عاصمة لبنان؟", ["بيروت"]),
+    ("ايه عاصمة سوريا؟", ["دمشق"]),
+    ("ايه عاصمة العراق؟", ["بغداد"]),
+    ("ايه عاصمة تركيا؟", ["انقرة", "أنقرة"]),
+    ("ايه عاصمة إيطاليا؟", ["روما"]),
+    ("ايه عاصمة إسبانيا؟", ["مدريد"]),
+    ("ايه عاصمة ألمانيا؟", ["برلين"]),
+    ("ايه عاصمة إنجلترا؟", ["لندن"]),
+    ("ايه عاصمة أمريكا؟", ["واشنطن"]),
+    ("ايه عاصمة اليابان؟", ["طوكيو"]),
+    ("ايه عاصمة الصين؟", ["بكين"]),
+    ("ايه عاصمة روسيا؟", ["موسكو"]),
+    ("ايه عاصمة الهند؟", ["نيودلهي", "نيو دلهي"]),
+    ("ايه عاصمة كندا؟", ["اوتاوا", "أوتاوا"]),
+    ("ايه عاصمة البرازيل؟", ["برازيليا"]),
+]
+
+Q_FOOTBALL = [
+    ("كام لاعب في فريق كرة القدم؟", ["11", "احد عشر"]),
+    ("كام دقيقة في مباراة كرة القدم؟", ["90", "تسعين"]),
+    ("كام شوط في المباراة؟", ["2", "شوطين", "اثنين"]),
+    ("مين كسب كأس العالم 2022؟", ["الارجنتين", "الأرجنتين"]),
+    ("مين كسب كأس العالم 2018؟", ["فرنسا"]),
+    ("مين كسب كأس العالم 2014؟", ["المانيا", "ألمانيا"]),
+    ("كام مرة كسبت البرازيل كأس العالم؟", ["5", "خمسة"]),
+    ("مين هداف كأس العالم 2022؟", ["مبابي"]),
+    ("مين أفضل لاعب في كأس العالم 2022؟", ["ميسي"]),
+    ("ايه النادي اللي ملعبه كامب نو؟", ["برشلونة", "برشلونه"]),
+    ("ايه النادي اللي ملعبه سانتياجو برنابيو؟", ["ريال مدريد", "الريال"]),
+    ("كام فريق بيصعد من كل مجموعة في دوري الأبطال؟", ["2", "اثنين"]),
+    ("مين أكثر لاعب فاز بالكرة الذهبية؟", ["ميسي"]),
+    ("ايه الدولة اللي استضافت مونديال 2010؟", ["جنوب افريقيا", "جنوب أفريقيا"]),
+    ("كام لاعب في فريق كرة اليد؟", ["7", "سبعة"]),
+]
+
+Q_RELIGION = [
+    ("كام سورة في القرآن الكريم؟", ["114"]),
+    ("ايه أطول سورة في القرآن؟", ["البقرة"]),
+    ("ايه أول سورة في القرآن؟", ["الفاتحة"]),
+    ("ايه أصغر سورة في القرآن؟", ["الكوثر"]),
+    ("كام جزء في القرآن الكريم؟", ["30", "ثلاثين"]),
+    ("كام عدد أركان الإسلام؟", ["5", "خمسة"]),
+    ("كام عدد الصلوات المفروضة في اليوم؟", ["5", "خمسة"]),
+    ("كام ركعة في صلاة الفجر؟", ["2", "ركعتين", "اثنين"]),
+    ("في أي شهر بيصوم المسلمون؟", ["رمضان"]),
+    ("في أي شهر هجري بيكون الحج؟", ["ذو الحجة", "ذي الحجة"]),
+    ("في أي مدينة المسجد الحرام؟", ["مكة", "مكه"]),
+    ("ايه أول مسجد بني في الإسلام؟", ["قباء"]),
+    ("مين أول الخلفاء الراشدين؟", ["ابو بكر", "أبو بكر"]),
+    ("ايه الكتاب اللي أنزل على موسى؟", ["التوراة"]),
+    ("ايه الكتاب اللي أنزل على عيسى؟", ["الإنجيل", "الانجيل"]),
+    ("كام عدد الأنبياء اللي ذكروا في القرآن؟", ["25", "خمسة وعشرين"]),
+]
+
+Q_RIDDLES = [
+    ("حاجة كل ما تاخد منها بتكبر؟", ["الحفرة", "حفرة"]),
+    ("بيمشي بلا رجلين وبيبكي بلا عينين؟", ["السحاب", "المطر", "سحاب"]),
+    ("عندها أسنان وما بتعضش؟", ["المشط", "مشط"]),
+    ("لها عين وما بتشوفش؟", ["الإبرة", "الابرة", "ابرة"]),
+    ("بيت مفيش فيه أبواب ولا شبابيك؟", ["بيت الشعر", "بيت شعر"]),
+    ("بيكتب وما بيقراش؟", ["القلم", "قلم"]),
+    ("بيدور حوالين نفسه طول اليوم؟", ["الساعة", "عقارب الساعة", "ساعة"]),
+    ("بينور البيت ومش شمس؟", ["اللمبة", "المصباح", "لمبة"]),
+    ("لو نطقت بيه كسرته؟", ["السكوت", "الصمت"]),
+    ("عنده وشين وما لوش لسان؟", ["العملة", "الفلوس", "عملة"]),
+    ("بيشرب الماية وما بيتبلش؟", ["النور", "الضوء", "ضوء"]),
+    ("كل ما تمشي بيتحرك معاك ومش بيعمل صوت؟", ["الظل", "ظل"]),
+]
+
+Q_SPEED = [
+    ("7 + 5 = كام؟", ["12"]),
+    ("9 × 3 = كام؟", ["27"]),
+    ("100 - 40 = كام؟", ["60"]),
+    ("6 × 6 = كام؟", ["36"]),
+    ("كام يوم في الأسبوع؟", ["7", "سبعة"]),
+    ("كام شهر في السنة؟", ["12", "اثناشر", "اثنا عشر"]),
+    ("كام أصابع في الإيد الواحدة؟", ["5", "خمسة"]),
+    ("ايه عاصمة مصر؟", ["القاهرة", "القاهره"]),
+    ("ايه لون السما في يوم صافي؟", ["ازرق", "أزرق"]),
+    ("كام عجلة في العربية؟", ["4", "اربع", "أربع"]),
+]
+
+PASSWORDS = [
+    ("القاهرة", "عاصمة مصر"), ("الاسكندرية", "مدينة على البحر المتوسط"), ("النيل", "أطول نهر"),
+    ("الاهرامات", "أثر فرعوني في الجيزة"), ("تليجرام", "التطبيق اللي إحنا فيه"),
+    ("مدرسة", "بتروحها كل يوم"), ("سيارة", "بتمشي على أربع عجلات"), ("تفاحة", "فاكهة حمرا"),
+    ("برتقال", "فاكهة واسم لون"), ("مفتاح", "بتفتح بيه الباب"), ("ساعة", "بتقيس الوقت"),
+    ("موبايل", "في إيدك دلوقتي"), ("قهوة", "مشروب الصبح"), ("ملعب", "بتلعب فيه الكورة"),
+    ("هدف", "بتسجله في الكورة"), ("كتاب", "بتقرا فيه"), ("قمر", "بيطلع بالليل"),
+    ("نجم", "بينور في السما"), ("بحر", "مية مالحة"), ("شمس", "بتطلع بالنهار"),
+]
+
+QSETS = {"عام": Q_GENERAL, "عواصم": Q_CAPITALS, "كورة": Q_FOOTBALL, "ديني": Q_RELIGION,
+         "فوازير": Q_RIDDLES, "اسرع": Q_SPEED}
+QREWARD = {"عام": 10, "عواصم": 10, "كورة": 10, "ديني": 15, "فوازير": 12, "اسرع": 8}
+QWAIT = {"عام": 20, "عواصم": 20, "كورة": 20, "ديني": 25, "فوازير": 25, "اسرع": 15}
+gcool = {}
+
+def gcool_ok(chat, uid, game, secs):
+    k = (game, chat, uid)
+    now = time.time()
+    if now - gcool.get(k, 0) < secs:
+        return False
+    gcool[k] = now
+    return True
+
+def wait_txt(secs):
+    return "استنى %d ثانية كمان وجرب تاني ⏳" % secs
+
+GAMES_KB = ReplyKeyboardMarkup([
+    [KeyboardButton("تخمين"), KeyboardButton("حزورة"), KeyboardButton("كلمة السر")],
+    [KeyboardButton("اكس او"), KeyboardButton("حجرة ورقة مقص"), KeyboardButton("نرد")],
+    [KeyboardButton("اسرع رد"), KeyboardButton("سؤال عام"), KeyboardButton("عواصم")],
+    [KeyboardButton("كرة قدم"), KeyboardButton("معلومات دينية"), KeyboardButton("فوازير")],
+    [KeyboardButton("من سيربح"), KeyboardButton("تحدي"), KeyboardButton("اعداء ولا اصحاب")],
+    [KeyboardButton("ترتيب الألعاب"), KeyboardButton("الرجوع")],
+], resize_keyboard=True)
+
+GAMES_TEXT = ("🎮 الألعاب — كلها بالكلام العادي:\n\n"
+              "🎯 فردية: تخمين، حزورة، فوازير، كلمة السر، اكس او، حجرة ورقة مقص، نرد، اسرع رد\n"
+              "🧠 معلومات: سؤال عام، عواصم، كرة قدم، معلومات دينية\n"
+              "👥 جماعية: من سيربح، تحدي (بالرد على عضو)، اعداء ولا اصحاب (بالرد على عضو)\n\n"
+              "🏆 كسبان = نقاط، وخسارة = ولا حاجة. ترتيب الألعاب بيوريك المتصدرين.")
+
+async def games_menu(u, c):
+    if u.effective_chat.type == "private":
+        await u.message.reply_text(GAMES_TEXT, reply_markup=GAMES_KB)
+    else:
+        await u.message.reply_text(GAMES_TEXT)
+
+# ---------- محرك الأسئلة ----------
+def active_q(c):
+    cur = c.chat_data.get("q")
+    if not cur:
+        return None
+    if time.time() - cur["t"] > cur.get("life", 180):
+        c.chat_data.pop("q", None)
+        return None
+    return cur
+
+async def ask_q(u, c, cat):
+    chat = u.effective_chat.id
+    cur = active_q(c)
+    if cur:
+        return await u.message.reply_text("في سؤال شغال دلوقتي:\n❓ %s\nجاوب عليه الأول 😉" % cur["q"])
+    wait = QWAIT[cat]
+    if not gcool_ok(chat, u.effective_user.id, "q_" + cat, wait):
+        return await u.message.reply_text(wait_txt(wait))
+    q, answers = random.choice(QSETS[cat])
+    c.chat_data["q"] = {"q": q, "ans": {norm_ans(a) for a in answers}, "reward": QREWARD[cat],
+                        "t": time.time(), "cat": cat, "by": u.effective_user.id}
+    await u.message.reply_text("❓ %s\n\nجاوب في الشات — اللي يجاوب صح بياخد %d نقطة." % (q, QREWARD[cat]))
+
+async def q_answer(u, c, txt):
+    cur = active_q(c)
+    if not cur:
+        return False
+    if norm_ans(txt) not in cur["ans"]:
+        return False
+    c.chat_data.pop("q", None)
+    add_points(u.effective_chat.id, u.effective_user.id, who(u), cur["reward"])
+    await u.message.reply_text("✅ صح يا %s! +%d نقطة 🎉" % (who(u), cur["reward"]))
+    return True
+
+async def riddle_cmd(u, c):
+    await ask_q(u, c, "فوازير")
+
+async def general_cmd(u, c):
+    await ask_q(u, c, "عام")
+
+async def capitals_cmd(u, c):
+    await ask_q(u, c, "عواصم")
+
+async def football_cmd(u, c):
+    await ask_q(u, c, "كورة")
+
+async def religion_cmd(u, c):
+    await ask_q(u, c, "ديني")
+
+async def speed_cmd(u, c):
+    await ask_q(u, c, "اسرع")
+
+# ---------- كلمة السر ----------
+async def password_cmd(u, c):
+    chat = u.effective_chat.id
+    cur = active_q(c)
+    if cur:
+        return await u.message.reply_text("في سؤال شغال دلوقتي:\n❓ %s\nجاوب عليه الأول 😉" % cur["q"])
+    if not gcool_ok(chat, u.effective_user.id, "pass", 25):
+        return await u.message.reply_text(wait_txt(25))
+    word, hint = random.choice(PASSWORDS)
+    letters = list(word)
+    random.shuffle(letters)
+    c.chat_data["q"] = {"q": "كلمة السر", "ans": {norm_ans(word)}, "reward": 15,
+                        "t": time.time(), "cat": "pass", "by": u.effective_user.id}
+    await u.message.reply_text("🔤 كلمة السر\n\nالحروف: %s\nتلميح: %s\n\nأول واحد يكتب الكلمة الصح ياخد 15 نقطة."
+                               % (" - ".join(letters), hint))
+
+# ---------- من سيربح ----------
+async def millionaire_cmd(u, c):
+    chat = u.effective_chat.id
+    cur = active_q(c)
+    if cur:
+        return await u.message.reply_text("في سؤال شغال دلوقتي:\n❓ %s\nجاوب عليه الأول 😉" % cur["q"])
+    if not gcool_ok(chat, u.effective_user.id, "million", 60):
+        return await u.message.reply_text(wait_txt(60))
+    q, answers = random.choice(Q_GENERAL)
+    correct = answers[0]
+    pool = [a[0] for a in Q_GENERAL if norm_ans(a[0]) != norm_ans(correct)]
+    opts = random.sample(pool, 3) + [correct]
+    random.shuffle(opts)
+    letters = ["أ", "ب", "ج", "د"]
+    idx = [norm_ans(o) for o in opts].index(norm_ans(correct))
+    lines = ["%s) %s" % (letters[i], opts[i]) for i in range(4)]
+    c.chat_data["q"] = {"q": q, "ans": {norm_ans(correct), norm_ans(letters[idx])}, "reward": 25,
+                        "t": time.time(), "cat": "million", "by": u.effective_user.id}
+    await u.message.reply_text("💰 من سيربح النقاط؟\n\n❓ %s\n\n%s\n\nاكتب الحرف أو الإجابة الصح — 25 نقطة."
+                               % (q, "\n".join(lines)))
+
+# ---------- حجرة ورقة مقص ----------
+RPS_BEAT = {"حجرة": "مقص", "ورقة": "حجرة", "مقص": "ورقة"}
+
+async def rps_cmd(u, c):
+    chat = u.effective_chat.id
+    if not gcool_ok(chat, u.effective_user.id, "rps", 5):
+        return await u.message.reply_text(wait_txt(5))
+    c.chat_data["rps"] = {"uid": u.effective_user.id, "t": time.time()}
+    await u.message.reply_text("✊✋✌️ حجرة ورقة مقص\n\nاكتب: حجرة أو ورقة أو مقص")
+
+async def rps_move(u, c, txt):
+    st = c.chat_data.get("rps")
+    if not st:
+        return False
+    if st["uid"] != u.effective_user.id:
+        return False
+    if time.time() - st["t"] > 120:
+        c.chat_data.pop("rps", None)
+        return False
+    pick = norm_ans(txt)
+    pick = {"حجره": "حجرة", "ورقه": "ورقة", "مقص": "مقص"}.get(pick, pick)
+    if pick not in RPS_BEAT:
+        return False
+    c.chat_data.pop("rps", None)
+    botp = random.choice(list(RPS_BEAT))
+    if pick == botp:
+        res = "🤝 تعادل — مفيش نقاط"
+    elif RPS_BEAT[pick] == botp:
+        add_points(u.effective_chat.id, u.effective_user.id, who(u), 10)
+        res = "🎉 كسبت! +10 نقاط"
+    else:
+        res = "😅 خسرت — ومفيش خسارة نقاط"
+    await u.message.reply_text("إنت %s — أنا %s\n%s" % (pick, botp, res))
+    return True
+
+# ---------- اكس او ----------
+XO_LINES = [(0, 1, 2), (3, 4, 5), (6, 7, 8), (0, 3, 6), (1, 4, 7), (2, 5, 8), (0, 4, 8), (2, 4, 6)]
+
+def xo_winner(b):
+    for a, m, d in XO_LINES:
+        if b[a] == b[m] == b[d] and b[a] != " ":
+            return b[a]
+    return "draw" if " " not in b else None
+
+def xo_board(b):
+    cells = [b[i] if b[i] != " " else str(i + 1) for i in range(9)]
+    return ("%s | %s | %s\n---------\n%s | %s | %s\n---------\n%s | %s | %s"
+            % tuple(cells))
+
+def xo_pick(b):
+    for mark in ("⭕", "❌"):
+        for i in range(9):
+            if b[i] == " ":
+                t = b[:]
+                t[i] = mark
+                if xo_winner(t) == mark:
+                    return i
+    if b[4] == " ":
+        return 4
+    for i in (0, 2, 6, 8):
+        if b[i] == " ":
+            return i
+    free = [i for i in range(9) if b[i] == " "]
+    return random.choice(free) if free else None
+
+async def xo_cmd(u, c):
+    chat = u.effective_chat.id
+    if not gcool_ok(chat, u.effective_user.id, "xo", 5):
+        return await u.message.reply_text(wait_txt(5))
+    b = [" "] * 9
+    c.chat_data["xo"] = {"b": b, "uid": u.effective_user.id, "t": time.time()}
+    await u.message.reply_text("❌⭕ اكس او — إنت ❌ وأنا ⭕\n\nاختار رقم من 1 لـ 9:\n\n" + xo_board(b))
+
+async def xo_move(u, c, txt):
+    st = c.chat_data.get("xo")
+    if not st or st["uid"] != u.effective_user.id:
+        return False
+    if time.time() - st["t"] > 600:
+        c.chat_data.pop("xo", None)
+        return False
+    t = norm_ans(txt)
+    if not t.isdigit():
+        return False
+    n = int(t)
+    if not 1 <= n <= 9:
+        return False
+    b = st["b"]
+    if b[n - 1] != " ":
+        await u.message.reply_text("المربع ده مشغول، اختار غيره.")
+        return True
+    b[n - 1] = "❌"
+    w = xo_winner(b)
+    if not w:
+        p = xo_pick(b)
+        if p is not None:
+            b[p] = "⭕"
+        w = xo_winner(b)
+    st["t"] = time.time()
+    if w == "❌":
+        c.chat_data.pop("xo", None)
+        add_points(u.effective_chat.id, u.effective_user.id, who(u), 20)
+        await u.message.reply_text("🎉 كسبتني! +20 نقطة\n\n" + xo_board(b))
+        return True
+    if w == "⭕":
+        c.chat_data.pop("xo", None)
+        await u.message.reply_text("😎 كسبتك المرة دي — ومفيش خسارة نقاط\n\n" + xo_board(b))
+        return True
+    if w == "draw":
+        c.chat_data.pop("xo", None)
+        add_points(u.effective_chat.id, u.effective_user.id, who(u), 5)
+        await u.message.reply_text("🤝 تعادل! +5 نقاط\n\n" + xo_board(b))
+        return True
+    await u.message.reply_text(xo_board(b))
+    return True
+
+# ---------- تحدي بين عضوين ----------
+async def duel_cmd(u, c):
+    if u.effective_chat.type == "private":
+        return await u.message.reply_text("التحدي في الجروب: ردّ على رسالة العضو واكتب «تحدي».")
+    rep = u.message.reply_to_message
+    if not rep or not rep.from_user or rep.from_user.is_bot or rep.from_user.id == u.effective_user.id:
+        return await u.message.reply_text("ردّ على رسالة العضو اللي عايز تتحداه واكتب: تحدي")
+    q, answers = random.choice(Q_GENERAL)
+    c.chat_data["duel"] = {"a": u.effective_user.id, "an": who(u), "b": rep.from_user.id,
+                           "bn": mention(rep.from_user), "ans": {norm_ans(x) for x in answers},
+                           "q": q, "t": time.time()}
+    await u.message.reply_text("⚔️ تحدي بين %s و %s\n\n❓ %s\n\nأول واحد فيهم يجاوب صح ياخد 20 نقطة."
+                               % (who(u), mention(rep.from_user), q))
+
+async def duel_answer(u, c, txt):
+    st = c.chat_data.get("duel")
+    if not st:
+        return False
+    if time.time() - st["t"] > 180:
+        c.chat_data.pop("duel", None)
+        return False
+    if u.effective_user.id not in (st["a"], st["b"]):
+        return False
+    if norm_ans(txt) not in st["ans"]:
+        return False
+    c.chat_data.pop("duel", None)
+    add_points(u.effective_chat.id, u.effective_user.id, who(u), 20)
+    await u.message.reply_text("🏅 %s كسب التحدي! +20 نقطة" % who(u))
+    return True
+
+# ---------- اعداء ولا اصحاب ----------
+async def friends_cmd(u, c):
+    if u.effective_chat.type == "private":
+        return await u.message.reply_text("اللعبة دي في الجروب: ردّ على رسالة العضو واكتب «اعداء ولا اصحاب».")
+    rep = u.message.reply_to_message
+    if not rep or not rep.from_user or rep.from_user.is_bot:
+        return await u.message.reply_text("ردّ على رسالة العضو واكتب: اعداء ولا اصحاب")
+    if not gcool_ok(u.effective_chat.id, u.effective_user.id, "friends", 60):
+        return await u.message.reply_text(wait_txt(60))
+    c.chat_data["vote"] = {"a": who(u), "b": mention(rep.from_user), "v": {}, "t": time.time()}
+    await u.message.reply_text("🗳️ اعداء ولا اصحاب؟\n\n%s 🤝 %s\n\nاكتبوا في الشات: اصحاب أو اعداء\n(التصويت لـ 60 ثانية)"
+                               % (who(u), mention(rep.from_user)))
+
+def vote_summary(st):
+    s = sum(1 for x in st["v"].values() if x == "اصحاب")
+    e = len(st["v"]) - s
+    res = "اصحاب 🤝" if s >= e else "اعداء ⚔️"
+    return res, s, e
+
+async def vote_cast(u, c, txt):
+    st = c.chat_data.get("vote")
+    if not st:
+        return False
+    v = norm_ans(txt)
+    if v not in ("اصحاب", "اعداء"):
+        return False
+    st["v"][u.effective_user.id] = v
+    n = len(st["v"])
+    if n < 5 and time.time() - st["t"] < 60:
+        await u.message.reply_text("🗳️ صوتك اتسجل (%d صوت لحد دلوقتي)" % n)
+        return True
+    c.chat_data.pop("vote", None)
+    res, s, e = vote_summary(st)
+    await u.message.reply_text("🗳️ النتيجة: %s\n\nاصحاب %d — اعداء %d" % (res, s, e))
+    return True
+
+async def vote_expire(u, c):
+    st = c.chat_data.get("vote")
+    if not st or time.time() - st["t"] < 60:
+        return False
+    c.chat_data.pop("vote", None)
+    if not st["v"]:
+        await u.message.reply_text("🗳️ التصويت خلص ومحدش صوّت 🙂")
+        return True
+    res, s, e = vote_summary(st)
+    await u.message.reply_text("🗳️ النتيجة: %s\n\nاصحاب %d — اعداء %d" % (res, s, e))
+    return True
+
+# ---------- نرد حر (بدون رهان) ----------
+async def dice_game(u, c):
+    chat = u.effective_chat.id
+    if not gcool_ok(chat, u.effective_user.id, "dicegame", 10):
+        return await u.message.reply_text(wait_txt(10))
+    a, b = random.randint(1, 6), random.randint(1, 6)
+    if a > b:
+        add_points(chat, u.effective_user.id, who(u), 5)
+        res = "🎉 كسبت! +5 نقاط"
+    elif a == b:
+        res = "🤝 تعادل — مفيش نقاط"
+    else:
+        res = "😅 خسرت — ومفيش خسارة نقاط"
+    await u.message.reply_text("🎲 إنت: %d — أنا: %d\n%s" % (a, b, res))
+
+ALIASES = {"الاوامر": help_cmd, "الأوامر": help_cmd, "اوامر": help_cmd, "ايدي": id_cmd,
+           "نقاطي": points, "توب": top, "ترتيب": top, "يومي": daily, "عملة": flip,
+           "زهر": dice, "تخمين": guess, "سؤال": quiz, "تحويل": give, "اسأل": ai, "اسال": ai,
+           "تحذير": warn_cmd, "كتم": mute_cmd, "طرد": kick_cmd, "حظر": ban_cmd, "حماية": protect_cmd}
+@owner_only
+async def autoreply_cmd(u, c):
+    v = (c.args[0] if c.args else "").lower()
+    if v not in ("on", "off"):
+        return await u.message.reply_text("استخدم /autoreply on أو /autoreply off\nدلوقتي: %s" % get_set("autoreply"))
+    db.execute("INSERT OR REPLACE INTO gset VALUES('autoreply',?)", (v,))
+    db.commit()
+    await u.message.reply_text("✅ تم تحديث الرد التلقائي: %s" % v)
+
+async def rules_cmd(u, c):
+    await u.message.reply_text("📜 قوانين الجروب\n\n1- الاحترام المتبادل.\n2- ممنوع الإزعاج والسبام.\n3- ممنوع نشر الروابط دون إذن الإدارة.\n4- الالتزام بتعليمات المشرفين.")
+
+async def welcome_new(u, c):
+    if cget(u.effective_chat.id, "welcome") == "off":
+        return
+    for us in (u.message.new_chat_members or []):
+        if not us.is_bot:
+            await u.message.reply_text("👑 أهلاً %s\nنورت جروب مافيا!" % (us.full_name or ""))
+
+async def play_cmd(u, c):
+    if u.effective_chat.type == "private":
+        return await u.message.reply_text("استخدم الأمر في الجروب بالرد على ملف صوتي.")
+    src = u.message.reply_to_message
+    if not src:
+        return await u.message.reply_text("🎵 ردّ على رسالة فيها ملف صوتي واكتب: شغل")
+    if src.audio:
+        fid, title = src.audio.file_id, src.audio.title or src.audio.file_name or "ملف صوتي"
+    elif src.document and (src.document.mime_type or "").startswith("audio/"):
+        fid, title = src.document.file_id, src.document.file_name or "ملف صوتي"
+    else:
+        return await u.message.reply_text("❌ الرسالة دي مفيهاش ملف صوتي.")
+    db.execute("INSERT INTO music_queue(chat_id,file_id,title) VALUES(?,?,?)", (u.effective_chat.id, fid, title))
+    db.commit()
+    await u.message.reply_text("✅ تمت إضافة %s." % title)
+    await send_next_music(u, c)
+
+async def send_next_music(u, c):
+    chat = u.effective_chat.id
+    r = db.execute("SELECT id,file_id,title FROM music_queue WHERE chat_id=? ORDER BY id LIMIT 1", (chat,)).fetchone()
+    if not r:
+        return await u.message.reply_text("🎵 القائمة فاضية.")
+    db.execute("DELETE FROM music_queue WHERE id=?", (r[0],))
+    db.commit()
+    try:
+        await c.bot.send_audio(chat, r[1], caption="🎵 MAFIA MUSIC\n🎧 %s" % r[2])
+    except Exception:
+        await u.message.reply_text("❌ معرفتش أبعت الملف الصوتي.")
+
+async def queue_cmd(u, c):
+    rows = db.execute("SELECT title FROM music_queue WHERE chat_id=? ORDER BY id", (u.effective_chat.id,)).fetchall()
+    if not rows:
+        return await u.message.reply_text("🎵 قائمة الانتظار فاضية.")
+    await u.message.reply_text(("🎶 قائمة الموسيقى:\n\n" + "\n".join("%d. %s" % (i, r[0]) for i, r in enumerate(rows, 1)))[:4000])
+
+async def next_cmd(u, c):
+    if u.effective_chat.type != "private" and await is_admin(u, c, u.effective_user.id):
+        await send_next_music(u, c)
+    else:
+        await u.message.reply_text("❌ الأمر للمشرفين فقط في الجروب.")
+
+async def stopmusic_cmd(u, c):
+    if u.effective_chat.type != "private" and await is_admin(u, c, u.effective_user.id):
+        db.execute("DELETE FROM music_queue WHERE chat_id=?", (u.effective_chat.id,))
+        db.commit()
+        await u.message.reply_text("⏹️ تم مسح قائمة الموسيقى.")
+    else:
+        await u.message.reply_text("❌ الأمر للمشرفين فقط في الجروب.")
+
+async def btn_music(u, c):
+    await u.message.reply_text("🎵 لتشغيل ملف صوتي داخل الجروب:\nابعت الملف الصوتي ثم ردّ عليه بـ: شغل (أو /play)\n/queue - القائمة\n/next - التالي (للأدمن)\n/stopmusic - مسح القائمة (للأدمن)\n\nدي ملفات صوتية في الشات، مش بث مباشر.")
+
+async def btn_panel(u, c):
+    if is_owner(u) and u.effective_chat.type == "private":
+        await panel(u, c)
+
+DEFAULT_GROUP = {"السلام عليكم": "وعليكم السلام ورحمة الله وبركاته 👑", "صباح الخير": "صباح النور ☀️",
+                 "مساء الخير": "مساء الفل 🌙", "عامل ايه": "تمام يا زعيم، نورت مافيا 👑",
+                 "شكرا": "العفو يا زعيم ❤️", "اسمك ايه": "أنا MAFIA BOT 🤖"}
+
+async def group_replies(u, txt):
+    if get_set("autoreply") != "on":
+        return
+    low = txt.lower()
+    for k, a in db.execute("SELECT keyword,answer FROM replies").fetchall():
+        if k in low:
+            return await u.message.reply_text(a)
+    for k, a in DEFAULT_GROUP.items():
+        if k in txt:
+            return await u.message.reply_text(a)
+
+ALIASES.update({"قوانين": rules_cmd, "القوانين": rules_cmd})
+
+# ---------------- تحميل وموسيقى وقرآن وأذان ----------------
+# محتاج: pip install yt-dlp tzdata   (و pkg install ffmpeg اختياري)
+# اختياري: YT_COOKIES=/path/cookies.txt لو يوتيوب طلب تسجيل دخول، و YT_PROXY لو عندك بروكسي
+MAX_BYTES = 49 * 1024 * 1024
+dl_lock = asyncio.Semaphore(1)
+last_dl = {}
+REPO_URL = "https://github.com/mfya84882-oss/ahmed-bot-files"
+SOCIAL_HOSTS = ("tiktok.com", "facebook.com", "fb.watch", "fb.com", "instagram.com")
+RANDOM_ARTISTS = ["عمرو دياب", "تامر حسني", "محمد منير", "ام كلثوم", "عبد الحليم حافظ", "شيرين", "حماقي",
+                  "محمد رمضان", "حسين الجسمي", "كاظم الساهر", "ويجز", "مروان موسى", "فيروز", "ماجد المهندس"]
+db.execute("CREATE TABLE IF NOT EXISTS songs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE)")
+db.execute("CREATE TABLE IF NOT EXISTS adhan (chat INTEGER PRIMARY KEY, city TEXT, country TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS adhan_sent (chat INTEGER, day TEXT, prayer TEXT, PRIMARY KEY(chat, day, prayer))")
+db.commit()
+
+def _ydl_base(outdir):
+    o = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 30, "retries": 3,
+         "outtmpl": os.path.join(outdir, "f_%(id)s.%(ext)s"), "max_filesize": MAX_BYTES}
+    if os.environ.get("YT_COOKIES"):
+        o["cookiefile"] = os.environ["YT_COOKIES"]
+    if os.environ.get("YT_PROXY"):
+        o["proxy"] = os.environ["YT_PROXY"]
+    return o
+
+def _download(target, kind, outdir):
+    """بينزّل ملف (audio/video). بيرجع (path, title) أو يرفع خطأ."""
+    import yt_dlp
+    limit = 900 if kind == "audio" else 600
+    fmt = "bestaudio[ext=m4a]/bestaudio" if kind == "audio" else "best[ext=mp4][height<=480]/best[ext=mp4]/best[height<=480]/best"
+    last = None
+    is_yt = target.startswith("ytsearch") or "youtu" in target
+    for client in ((None, "android_vr", "web_embedded", "mweb", "tv") if is_yt else (None,)):
+        o = _ydl_base(outdir)
+        o["format"] = fmt
+        o["match_filter"] = yt_dlp.utils.match_filter_func("duration < %d" % limit)
+        if client:
+            o["extractor_args"] = {"youtube": {"player_client": [client]}}
+        try:
+            with yt_dlp.YoutubeDL(o) as y:
+                info = y.extract_info(target, download=True)
+            if info and info.get("entries"):
+                info = next((e for e in info["entries"] if e), None)
+            files = [f for f in glob.glob(os.path.join(outdir, "f_*")) if not f.endswith((".part", ".ytdl"))]
+            if info and files:
+                return files[0], (info.get("title") or "ملف")
+            last = "طويل أو كبير"
+        except Exception as e:
+            last = str(e)[:200]
+    raise RuntimeError(last or "فشل")
+
+def _search(q, n=5):
+    import yt_dlp
+    o = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True, "socket_timeout": 20}
+    if os.environ.get("YT_PROXY"):
+        o["proxy"] = os.environ["YT_PROXY"]
+    with yt_dlp.YoutubeDL(o) as y:
+        r = y.extract_info("ytsearch%d:%s" % (n, q), download=False)
+    return [(e.get("title") or "?", "https://www.youtube.com/watch?v=" + e["id"], e.get("duration") or 0) for e in (r.get("entries") or []) if e]
+
+async def _cooldown(u, secs=15):
+    uid = u.effective_user.id
+    w = secs - (time.time() - last_dl.get(uid, 0))
+    if w > 0:
+        await u.message.reply_text("استنى %d ثانية." % (w + 1))
+        return False
+    last_dl[uid] = time.time()
+    return True
+
+async def fetch_send(u, c, kind, target, label=None):
+    st = await u.message.reply_text("⏳ جاري التحميل...")
+    d = tempfile.mkdtemp(prefix="bot_")
+    try:
+        async with dl_lock:
+            path, title = await asyncio.get_running_loop().run_in_executor(None, _download, target, kind, d)
+        if os.path.getsize(path) > MAX_BYTES:
+            return await st.edit_text("❌ الملف أكبر من 49 ميجا (حد تليجرام للبوتات).")
+        with open(path, "rb") as f:
+            if kind == "audio":
+                await c.bot.send_audio(u.effective_chat.id, f, title=title[:60], caption="🎧 " + title[:200],
+                                       reply_to_message_id=u.message.message_id)
+            else:
+                await c.bot.send_video(u.effective_chat.id, f, caption="🎬 " + title[:200],
+                                       reply_to_message_id=u.message.message_id, supports_streaming=True)
+        try:
+            await st.delete()
+        except Exception:
+            pass
+        return True
+    except Exception as e:
+        logging.warning("download error: %s", e)
+        msg = str(e)
+        if "Sign in" in msg or "bot" in msg.lower():
+            hint = "يوتيوب رفض الطلب (بيشك إنه بوت). جرب بعد شوية أو حط YT_COOKIES."
+        elif "طويل" in msg:
+            hint = "المقطع طويل أو كبير (الحد 15 دقيقة صوت، 10 دقايق فيديو، 49 ميجا)."
+        else:
+            hint = "معرفتش أحمّله. جرب اسم تاني أو رابط."
+        await st.edit_text("❌ " + hint)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+def _need_arg(c):
+    return " ".join(c.args or []).strip()
+
+async def song_cmd(u, c):
+    src = u.message.reply_to_message
+    if not _need_arg(c) and src and (src.audio or src.document):
+        return await play_cmd(u, c)
+    q = _need_arg(c)
+    if not q:
+        return await u.message.reply_text("اكتب اسم الأغنية بعد الأمر. مثال: شغل خليك معايا")
+    if await _cooldown(u):
+        await fetch_send(u, c, "audio", q if q.startswith("http") else "ytsearch1:" + q)
+
+async def video_cmd(u, c):
+    q = _need_arg(c)
+    if not q:
+        return await u.message.reply_text("اكتب اسم الفيديو بعد الأمر. مثال: فيديو خليك معايا")
+    if await _cooldown(u):
+        await fetch_send(u, c, "video", q if q.startswith("http") else "ytsearch1:" + q)
+
+async def social_cmd(u, c):
+    url = _need_arg(c)
+    host = urllib.parse.urlparse(url).netloc.lower()
+    if not url.startswith("http") or not any(h in host for h in SOCIAL_HOSTS):
+        return await u.message.reply_text("اكتب: سوشيال + رابط (تيك توك / فيسبوك / انستجرام)")
+    if await _cooldown(u):
+        await fetch_send(u, c, "video", url)
+
+async def random_cmd(u, c):
+    names = [r[0] for r in db.execute("SELECT name FROM songs").fetchall()]
+    q = random.choice(names) if names else random.choice(RANDOM_ARTISTS) + " اغنية"
+    if await _cooldown(u):
+        if not names:
+            try:
+                res = await asyncio.get_running_loop().run_in_executor(None, _search, q, 8)
+                if res:
+                    return await fetch_send(u, c, "audio", random.choice(res)[1])
+            except Exception:
+                pass
+        await fetch_send(u, c, "audio", "ytsearch1:" + q)
+
+async def search_cmd(u, c):
+    q = _need_arg(c)
+    if not q:
+        return await u.message.reply_text("اكتب: بحث + اسم. مثال: بحث عمرو دياب")
+    if not await _cooldown(u, 5):
+        return
+    try:
+        res = await asyncio.get_running_loop().run_in_executor(None, _search, q, 5)
+    except Exception:
+        return await u.message.reply_text("❌ معرفتش أبحث دلوقتي.")
+    if not res:
+        return await u.message.reply_text("مفيش نتايج.")
+    lines = ["%d. %s (%d:%02d)\n%s" % (i, t, d // 60, d % 60, l) for i, (t, l, d) in enumerate(res, 1)]
+    await u.message.reply_text("🔎 نتايج «%s»:\n\n%s\n\nللتشغيل: شغل + الاسم أو الرابط" % (q, "\n\n".join(lines)), disable_web_page_preview=True)
+
+async def mix_cmd(u, c):
+    q = _need_arg(c)
+    if not q:
+        return await u.message.reply_text("اكتب: ميكس + اسم. مثال: ميكس عمرو دياب")
+    if not await _cooldown(u, 60):
+        return
+    try:
+        res = await asyncio.get_running_loop().run_in_executor(None, _search, q, 6)
+    except Exception:
+        return await u.message.reply_text("❌ معرفتش أبحث دلوقتي.")
+    res = [r for r in res if 0 < r[2] < 600][:3]
+    if not res:
+        return await u.message.reply_text("مفيش نتايج مناسبة.")
+    await u.message.reply_text("🎶 ميكس %s: %d أغاني جاية..." % (q, len(res)))
+    for t, l, d in res:
+        await fetch_send(u, c, "audio", l)
+
+async def songs_cmd(u, c):
+    names = [r[0] for r in db.execute("SELECT name FROM songs ORDER BY id").fetchall()]
+    if not names:
+        return await u.message.reply_text("🎵 قايمة الأغاني فاضية.\\nالمالك يضيف بـ /addsong اسم الأغنية.\\nتقدر تشغل أي أغنية: شغل + الاسم، أو تشغيل عشوائي.".replace("\\n", "\n"))
+    await u.message.reply_text(("🎵 قايمة الأغاني:\n\n" + "\n".join("%d. %s" % (i, n) for i, n in enumerate(names, 1)) + "\n\nللتشغيل: شغل + الاسم")[:4000])
+
+async def addsong_cmd(u, c):
+    if not is_owner(u):
+        return
+    n = _need_arg(c)
+    if not n:
+        return await u.message.reply_text("استخدم /addsong اسم الأغنية - الفنان")
+    db.execute("INSERT OR IGNORE INTO songs(name) VALUES(?)", (n,))
+    db.commit()
+    await u.message.reply_text("✅ اتضافت للقايمة.")
+
+async def delsong_cmd(u, c):
+    if not is_owner(u):
+        return
+    db.execute("DELETE FROM songs WHERE name=?", (_need_arg(c),))
+    db.commit()
+    await u.message.reply_text("✅ اتمسحت لو كانت موجودة.")
+
+_surahs = {"t": 0, "list": []}
+
+def _get_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+def _surah_list():
+    if _surahs["list"]:
+        return _surahs["list"]
+    d = _get_json("https://api.alquran.cloud/v1/surah")["data"]
+    _surahs["list"] = [(x["number"], x["name"].replace("سُورَةُ ", "").strip()) for x in d]
+    return _surahs["list"]
+
+def _norm_ar(t):
+    t = re.sub(r"[\u064B-\u0652\u0670\u0640]", "", t)
+    return t.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه").replace("ى", "ي").replace("سوره", "").replace("ٱ", "ا").strip()
+
+async def quran_cmd(u, c):
+    arg = _need_arg(c)
+    loop = asyncio.get_running_loop()
+    try:
+        lst = await loop.run_in_executor(None, _surah_list)
+    except Exception:
+        return await u.message.reply_text("❌ معرفتش أجيب قايمة السور دلوقتي.")
+    if not arg:
+        if not await _cooldown(u, 5):
+            return
+        return await random_ayah(u, c)
+    num = None
+    if arg.isdigit():
+        num = int(arg)
+    else:
+        na = _norm_ar(arg)
+        for n, nm in lst:
+            if _norm_ar(nm) == na or (na and na in _norm_ar(nm)):
+                num = n
+                break
+    if not num or not 1 <= num <= 114:
+        return await u.message.reply_text("مش لاقي السورة دي. اكتب قران لعرض القايمة.")
+    if not await _cooldown(u):
+        return
+    st = await u.message.reply_text("⏳ جاري تحميل السورة...")
+    url = "https://cdn.islamic.network/quran/audio-surah/128/ar.alafasy/%d.mp3" % num
+    d = tempfile.mkdtemp(prefix="bot_")
+    try:
+        def get():
+            p = os.path.join(d, "s.mp3")
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as r, open(p, "wb") as f:
+                size = int(r.headers.get("Content-Length") or 0)
+                if size > MAX_BYTES:
+                    raise RuntimeError("big")
+                shutil.copyfileobj(r, f)
+            return p
+        p = await loop.run_in_executor(None, get)
+        name = dict(lst).get(num, str(num))
+        with open(p, "rb") as f:
+            await c.bot.send_audio(u.effective_chat.id, f, title="سورة " + name, performer="مشاري العفاسي", caption="📖 سورة " + name)
+        await st.delete()
+    except Exception as e:
+        await st.edit_text("❌ السورة دي كبيرة أو حصل خطأ." if "big" in str(e) else "❌ معرفتش أحمّل السورة.")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+CITY_MAP = {"القاهره": "Cairo", "القاهرة": "Cairo", "الاسكندريه": "Alexandria", "الاسكندرية": "Alexandria", "الجيزه": "Giza",
+            "الجيزة": "Giza", "المنصوره": "Mansoura", "المنصورة": "Mansoura", "طنطا": "Tanta", "اسيوط": "Asyut",
+            "الاقصر": "Luxor", "اسوان": "Aswan", "بورسعيد": "Port Said", "السويس": "Suez", "الزقازيق": "Zagazig"}
+PRAYERS = [("Fajr", "الفجر"), ("Dhuhr", "الظهر"), ("Asr", "العصر"), ("Maghrib", "المغرب"), ("Isha", "العشاء")]
+_adhan_cache = {}
+
+def _timings(city, country):
+    key = (city, country)
+    ent = _adhan_cache.get(key)
+    today = datetime.date.today().isoformat()
+    tzn = "Africa/Cairo"
+    url = "https://api.aladhan.com/v1/timingsByCity?city=%s&country=%s&method=5" % (urllib.parse.quote(city), urllib.parse.quote(country))
+    d = _get_json(url)["data"]
+    tzn = d["meta"].get("timezone", tzn)
+    return {k: d["timings"][k][:5] for k, _ in PRAYERS}, tzn
+
+def _local_now(tzn):
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.datetime.now(ZoneInfo(tzn))
+    except Exception:
+        return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=2)))
+
+async def adhan_on(u, c):
+    chat = u.effective_chat.id
+    if u.effective_chat.type != "private" and not await is_admin(u, c, u.effective_user.id):
+        return await u.message.reply_text("❌ الأمر للمشرفين فقط.")
+    arg = _need_arg(c)
+    city = CITY_MAP.get(arg, arg) if arg else "Cairo"
+    country = "Egypt"
+    try:
+        tm, tzn = await asyncio.get_running_loop().run_in_executor(None, _timings, city, country)
+    except Exception:
+        return await u.message.reply_text("❌ معرفتش أجيب مواعيد الصلاة للمدينة دي. جرب: تفعيل الاذان القاهرة")
+    db.execute("INSERT OR REPLACE INTO adhan VALUES(?,?,?)", (chat, city, country))
+    db.commit()
+    await u.message.reply_text("🕌 تم تفعيل تنبيهات الصلاة (%s، %s).\nمواعيد النهاردة: %s\nللإلغاء: الغاء الاذان" % (
+        city, country, " | ".join("%s %s" % (ar, tm[k]) for k, ar in PRAYERS)))
+
+async def adhan_off(u, c):
+    if u.effective_chat.type != "private" and not await is_admin(u, c, u.effective_user.id):
+        return await u.message.reply_text("❌ الأمر للمشرفين فقط.")
+    db.execute("DELETE FROM adhan WHERE chat=?", (u.effective_chat.id,))
+    db.commit()
+    await u.message.reply_text("🕌 تم إلغاء تنبيهات الصلاة.")
+
+async def adhan_loop(app):
+    while True:
+        try:
+            await asyncio.sleep(30)
+            rows = db.execute("SELECT chat,city,country FROM adhan").fetchall()
+            for chat, city, country in rows:
+                key = (city, country)
+                now0 = _local_now("Africa/Cairo").date().isoformat()
+                ent = _adhan_cache.get(key)
+                if not ent or ent[0] != now0:
+                    try:
+                        tm, tzn = await asyncio.get_running_loop().run_in_executor(None, _timings, city, country)
+                        ent = _adhan_cache[key] = (now0, tm, tzn)
+                    except Exception:
+                        continue
+                _, tm, tzn = ent
+                now = _local_now(tzn)
+                hm, day = now.strftime("%H:%M"), now.date().isoformat()
+                for k, ar in PRAYERS:
+                    if tm[k] == hm and not db.execute("SELECT 1 FROM adhan_sent WHERE chat=? AND day=? AND prayer=?", (chat, day, k)).fetchone():
+                        db.execute("INSERT OR IGNORE INTO adhan_sent VALUES(?,?,?)", (chat, day, k))
+                        db.commit()
+                        try:
+                            await app.bot.send_message(chat, "🕌 حان الآن موعد أذان %s حسب توقيت %s.\nحيّ على الصلاة 🤲" % (ar, city))
+                        except Exception:
+                            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logging.warning("adhan loop: %s", e)
+
+async def ping_cmd(u, c):
+    t = time.time()
+    m = await u.message.reply_text("🏓 بنج...")
+    await m.edit_text("🏓 بونج! %d ms" % ((time.time() - t) * 1000))
+
+async def source_cmd(u, c):
+    await u.message.reply_text("👑 MAFIA BOT\n\nبوت تواصل ونقاط وألعاب وحماية وموسيقى وقرآن وأذان وذكاء اصطناعي.\nبايثون + python-telegram-bot\nالكود: " + REPO_URL + "\nصاحب البوت: عمك مفيا الهولندي", disable_web_page_preview=True)
+
+ALIASES.update({"شغل": song_cmd, "تشغيل": song_cmd, "تنزيل": song_cmd, "فيد": video_cmd, "فيديو": video_cmd, "تحميل": video_cmd,
+                "بحث": search_cmd, "ميكس": mix_cmd, "اغاني": songs_cmd, "قران": quran_cmd, "القران": quran_cmd, "قرآن": quran_cmd,
+                "بنج": ping_cmd, "سورس": source_cmd, "سوس": source_cmd, "سوشيال": social_cmd})
+_TW_EXTRA = ({"تشغيل عشوائي": random_cmd, "شغل عشوائي": random_cmd, "تفعيل الاذان": adhan_on, "تفعيل الأذان": adhan_on,
+                  "الغاء الاذان": adhan_off, "الغاء الأذان": adhan_off})
+
+async def _post_init(app):
+    app.bot_data["adhan_task"] = asyncio.get_running_loop().create_task(adhan_loop(app))
+
+# ---------------- محتوى: قرآن عشوائي، اذكار، شعر، اقتباسات، قصص، ختمة، صور ----------------
+db.execute("CREATE TABLE IF NOT EXISTS content (id INTEGER PRIMARY KEY AUTOINCREMENT, cat TEXT, text TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS media (id INTEGER PRIMARY KEY AUTOINCREMENT, cat TEXT, file_id TEXT, kind TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS khatma (uid INTEGER PRIMARY KEY, pages INTEGER DEFAULT 0, done INTEGER DEFAULT 0)")
+db.commit()
+
+POEMS = [
+    "على قدرِ أهلِ العزمِ تأتي العزائمُ\nوتأتي على قدرِ الكرامِ المكارمُ\n\n— المتنبي",
+    "ما كلُّ ما يتمنّى المرءُ يُدركُهُ\nتجري الرياحُ بما لا تشتهي السفنُ\n\n— المتنبي",
+    "إذا غامَرتَ في شرفٍ مَرومِ\nفلا تقنعْ بما دونَ النجومِ\n\n— المتنبي",
+    "الخيلُ والليلُ والبيداءُ تعرفُني\nوالسيفُ والرمحُ والقرطاسُ والقلمُ\n\n— المتنبي",
+    "وما نيلُ المطالبِ بالتمنّي\nولكنْ تؤخذُ الدنيا غِلابا\n\n— أحمد شوقي",
+    "إذا الشعبُ يوماً أرادَ الحياةَ\nفلا بدَّ أن يستجيبَ القدرْ\nولا بدَّ لليلِ أن ينجلي\nولا بدَّ للقيدِ أن ينكسرْ\n\n— أبو القاسم الشابي",
+    "دعِ الأيامَ تفعلُ ما تشاءُ\nوطِبْ نفساً إذا حكمَ القضاءُ\nولا تجزعْ لحادثةِ الليالي\nفما لحوادثِ الدنيا بقاءُ\n\n— الإمام الشافعي",
+    "أيُّهذا الشاكي وما بكَ داءٌ\nكنْ جميلاً ترى الوجودَ جميلا\n\n— إيليا أبو ماضي",
+    "قِفا نبكِ من ذكرى حبيبٍ ومنزلِ\nبسقطِ اللّوى بينَ الدَّخولِ فحَوْملِ\n\n— امرؤ القيس",
+]
+PROVERBS = [
+    "من جدّ وجد، ومن زرع حصد.",
+    "الصبر مفتاح الفرج.",
+    "العلم في الصغر كالنقش على الحجر.",
+    "الوقت كالسيف، إن لم تقطعه قطعك.",
+    "الجار قبل الدار، والرفيق قبل الطريق.",
+    "خير الكلام ما قلّ ودلّ.",
+    "لا تؤجل عمل اليوم إلى الغد.",
+    "الصديق وقت الضيق.",
+    "من سار على الدرب وصل.",
+    "اللسان الطيب يفتح القلوب المغلقة.",
+    "القناعة كنز لا يفنى.",
+    "إذا كان الكلام من فضة فالسكوت من ذهب.",
+    "رُبَّ كلمةٍ طيبة غيّرت يوم إنسان.",
+    "ما كل ما يلمع ذهباً.",
+]
+STORIES = [
+    "🌱 الشجرة الصغيرة\n\nكانت شجرة صغيرة تشتكي أنها لا تكبر بسرعة مثل غيرها. قال لها البستاني: «الجذور تكبر قبل أن تراها العيون». مرت السنين وصارت أقوى شجرة في الحديقة، لأنها أخذت وقتها لتقوى من الداخل.\n\nالعبرة: النجاح البطيء الثابت يدوم أكثر.",
+    "🐜 النملة والصيف\n\nفي أيام الصيف كانت نملة تجمع الحبوب بينما صديقها يلعب. جاء الشتاء وجاع الصديق، فتقاسمت النملة معه طعامها وقالت: «تعلّم من اليوم أن تجمع قبل أن تحتاج».\n\nالعبرة: الاستعداد المبكر أفضل من الندم.",
+    "🔑 المفتاح الصدئ\n\nوجد طفل مفتاحاً صدئاً فرماه. رآه جده فنظّفه وجرّبه على صندوق قديم ففُتح. قال الجد: «ما يبدو عديم القيمة قد يفتح بابا كبيرا إن اعتنيت به».\n\nالعبرة: لا تحتقر الأشياء ولا الناس من الشكل.",
+    "🐦 العصفور والعاصفة\n\nاحتمت العصافير تحت الشجر وقت العاصفة، أما العصفور الحكيم فطار فوق السحب. قال: «المشكلة لا تختفي إذا خبأت رأسك، لكن ترتفع عنها إذا غيّرت زاويتك».\n\nالعبرة: غيّر نظرتك للمشكلة وستبدو أصغر.",
+    "💧 قطرة الماء\n\nقالت قطرة: «ماذا أفعل وأنا صغيرة؟» ثم تجمّعت مع آلاف القطرات فصارت نهراً يروي مدينة كاملة.\n\nالعبرة: الجهد الصغير مع التعاون يصنع أثراً كبيراً.",
+]
+MEDIA_CATS = ["افتارات بنات", "افتارات عيال", "افتارات تطقيم", "افتارات فنانين", "افتارات انمي", "افتارات كيوب",
+              "هيدرات", "جداريات", "ميمز", "ايدت", "قيفات"]
+TEXT_CATS = {"شعر": POEMS, "اقتباسات": PROVERBS, "قصص": STORIES}
+_azkar = {"list": []}
+
+def pick_text(cat):
+    pool = list(TEXT_CATS[cat]) + [r[0] for r in db.execute("SELECT text FROM content WHERE cat=?", (cat,)).fetchall()]
+    return random.choice(pool)
+
+async def poem_cmd(u, c):
+    await u.message.reply_text("📜 " + pick_text("شعر"))
+
+async def quote_cmd(u, c):
+    await u.message.reply_text("💬 " + pick_text("اقتباسات"))
+
+async def story_cmd(u, c):
+    await u.message.reply_text(pick_text("قصص"))
+
+def _load_azkar():
+    if not _azkar["list"]:
+        d = _get_json("https://raw.githubusercontent.com/Seen-Arabic/Morning-And-Evening-Adhkar-DB/main/ar.json")
+        _azkar["list"] = [x for x in d if x.get("content")]
+    return _azkar["list"]
+
+async def azkar_cmd(u, c):
+    try:
+        items = await asyncio.get_running_loop().run_in_executor(None, _load_azkar)
+        z = random.choice(items)
+        txt = "🤲 " + z["content"].strip()
+        if z.get("count_description"):
+            txt += "\n\n🔁 التكرار: " + z["count_description"]
+        if z.get("fadl"):
+            txt += "\n✨ " + z["fadl"][:300]
+        await u.message.reply_text(txt[:4000])
+    except Exception:
+        await u.message.reply_text("🤲 سبحان الله وبحمده، سبحان الله العظيم.\n\n(معرفتش أجيب الأذكار دلوقتي، جرب بعد شوية)")
+
+async def random_ayah(u, c):
+    n = random.randint(1, 6236)
+    d = tempfile.mkdtemp(prefix="bot_")
+    try:
+        def get():
+            j = _get_json("https://api.alquran.cloud/v1/ayah/%d/ar.alafasy" % n)["data"]
+            p = os.path.join(d, "a.mp3")
+            req = urllib.request.Request("https://cdn.islamic.network/quran/audio/128/ar.alafasy/%d.mp3" % n, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as r, open(p, "wb") as f:
+                shutil.copyfileobj(r, f)
+            return j, p
+        j, p = await asyncio.get_running_loop().run_in_executor(None, get)
+        cap = "﴿%s﴾\n\nسورة %s - آية %d" % (j["text"], j["surah"]["name"].replace("سُورَةُ ", ""), j["numberInSurah"])
+        with open(p, "rb") as f:
+            await c.bot.send_audio(u.effective_chat.id, f, title="آية", performer="مشاري العفاسي", caption=cap[:1000],
+                                   reply_to_message_id=u.message.message_id)
+    except Exception:
+        await u.message.reply_text("❌ معرفتش أجيب آية دلوقتي.")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+async def surahs_cmd(u, c):
+    c.args = []
+    await _surah_menu(u, c)
+
+async def _surah_menu(u, c):
+    lst = await asyncio.get_running_loop().run_in_executor(None, _surah_list)
+    await u.message.reply_text(("📖 القرآن الكريم (الشيخ مشاري العفاسي)\n\n" + "  ".join("%d-%s" % (n, nm) for n, nm in lst))[:4000])
+    await u.message.reply_text("لسماع سورة: قران + رقمها أو اسمها. مثال: قران 36  أو  قران يس\nآية عشوائية: قران")
+
+async def khatma_cmd(u, c):
+    uid = u.effective_user.id
+    row = db.execute("SELECT pages, done FROM khatma WHERE uid=?", (uid,)).fetchone()
+    pages, done = row if row else (0, 0)
+    arg = _need_arg(c)
+    msg_done = ""
+    if arg in ("صفر", "جديده", "جديدة", "ريست"):
+        pages = 0
+    elif arg.isdigit():
+        pages += max(0, min(int(arg), 604))
+        if pages >= 604:
+            done += 1
+            pages -= 604
+            msg_done = "\n🎉 ما شاء الله، ختمت القرآن! تقبل الله منك. (ختماتك: %d)" % done
+    db.execute("INSERT OR REPLACE INTO khatma VALUES(?,?,?)", (uid, pages, done))
+    db.commit()
+    bar = "▓" * int(pages / 604 * 20) + "░" * (20 - int(pages / 604 * 20))
+    txt = "📿 ختمتك\n\n%s %d%%\nقرأت %d من 604 صفحة\nباقي %d صفحة\nالختمات المكتملة: %d\n\nلتسجيل ورد: ختمة + عدد الصفحات (مثال: ختمة 5)\nلبدء ختمة جديدة: ختمة صفر" % (bar, pages * 100 // 604, pages, 604 - pages, done)
+    txt += msg_done
+    await u.message.reply_text(txt)
+
+async def send_media_cat(u, c, cat):
+    rows = db.execute("SELECT file_id, kind FROM media WHERE cat=?", (cat,)).fetchall()
+    if not rows:
+        return await u.message.reply_text("القسم ده لسه فاضي. المالك يقدر يضيف: يرد على صورة بكلمة «اضف %s»." % cat)
+    fid, kind = random.choice(rows)
+    send = getattr(c.bot, "send_" + kind)
+    try:
+        await send(u.effective_chat.id, fid, reply_to_message_id=u.message.message_id)
+    except Exception:
+        await u.message.reply_text("❌ معرفتش أبعت الملف.")
+
+async def add_media_cmd(u, c):
+    if not is_owner(u):
+        return
+    cat = _need_arg(c)
+    if cat not in MEDIA_CATS:
+        return await u.message.reply_text("اكتب اسم القسم بعد اضف. الأقسام:\n" + "\n".join(MEDIA_CATS))
+    r = u.message.reply_to_message
+    if not r:
+        return await u.message.reply_text("ردّ على صورة أو فيديو أو GIF بالأمر: اضف %s" % cat)
+    if r.photo:
+        fid, kind = r.photo[-1].file_id, "photo"
+    elif r.animation:
+        fid, kind = r.animation.file_id, "animation"
+    elif r.video:
+        fid, kind = r.video.file_id, "video"
+    else:
+        return await u.message.reply_text("ردّ على صورة أو فيديو أو GIF.")
+    db.execute("INSERT INTO media(cat,file_id,kind) VALUES(?,?,?)", (cat, fid, kind))
+    db.commit()
+    n = db.execute("SELECT COUNT(*) FROM media WHERE cat=?", (cat,)).fetchone()[0]
+    await u.message.reply_text("✅ اتضافت لقسم %s (العدد: %d)." % (cat, n))
+
+async def add_content_cmd(u, c):
+    if not is_owner(u):
+        return
+    v = u.message.text.partition(" ")[2]
+    if "|" not in v:
+        return await u.message.reply_text("استخدم:\n/addcontent شعر | النص\nالأقسام: شعر، اقتباسات، قصص")
+    cat, text = [x.strip() for x in v.split("|", 1)]
+    if cat not in TEXT_CATS or not text:
+        return await u.message.reply_text("القسم لازم يكون: شعر أو اقتباسات أو قصص.")
+    db.execute("INSERT INTO content(cat,text) VALUES(?,?)", (cat, text))
+    db.commit()
+    await u.message.reply_text("✅ اتضاف.")
+
+def _kb(rows):
+    return ReplyKeyboardMarkup([[KeyboardButton(x) for x in r] for r in rows], resize_keyboard=True)
+
+MORE_KB = _kb([["الختمه", "قران"], ["اذكار", "اقتباسات"], ["شعر", "قصص"], ["قسم الافتارات", "قسم القيفات"],
+               ["هيدرات", "جداريات"], ["ميمز", "ايدت"], ["اطربني", "افلام"], ["الرجوع"]])
+AVATAR_KB = _kb([["افتارات عيال", "افتارات بنات"], ["افتارات فنانين", "افتارات تطقيم"], ["افتارات كيوب", "افتارات انمي"], ["الرجوع"]])
+
+async def more_menu(u, c):
+    if u.effective_chat.type == "private":
+        await u.message.reply_text("🌟 المزايا", reply_markup=MORE_KB)
+    else:
+        await u.message.reply_text("🌟 المزايا: " + "، ".join(["الختمه", "قران", "اذكار", "اقتباسات", "شعر", "قصص", "هيدرات", "جداريات", "ميمز", "ايدت", "افتارات بنات", "قيفات"]))
+
+async def avatar_menu(u, c):
+    if u.effective_chat.type == "private":
+        await u.message.reply_text("اختار الأفتار اللي عايزه 👇", reply_markup=AVATAR_KB)
+    else:
+        await u.message.reply_text("الأقسام: " + "، ".join(x for x in MEDIA_CATS if x.startswith("افتارات")))
+
+async def back_menu(u, c):
+    await u.message.reply_text("👑 القائمة الرئيسية", reply_markup=KEYBOARD)
+
+async def movies_cmd(u, c):
+    await u.message.reply_text("🎬 الأفلام مش متاحة في البوت (حقوق النشر). تقدر تلاقي الأفلام على خدمات المشاهدة الرسمية.")
+
+
+ALIASES.update({"اذكار": azkar_cmd, "أذكار": azkar_cmd, "شعر": poem_cmd, "اقتباسات": quote_cmd, "اقتباس": quote_cmd,
+                "قصص": story_cmd, "قصه": story_cmd, "قصة": story_cmd, "الختمه": khatma_cmd, "الختمة": khatma_cmd,
+                "ختمة": khatma_cmd, "ختمه": khatma_cmd, "السور": surahs_cmd, "اضف": add_media_cmd})
+
+BUTTONS = {"👑 لوحة مافيا": btn_home, "📋 قائمة الأوامر": help_cmd, "🛡️ الحماية والأمان": btn_security,
+           "🎮 الألعاب": btn_games, "🏆 نقاطي": points, "👤 حسابي": btn_account,
+           "📞 تواصل مع الإدارة": btn_contact, "📞 الدعم": btn_contact, "🎵 الموسيقى": btn_music,
+           "📋 الأوامر": help_cmd, "👑 لوحة المالك": btn_panel, "ℹ️ معلومات البوت": btn_about,
+           "🌟 مزايا اخرى": more_menu, "مزايا اخرى": more_menu, "مميزات اخرى": more_menu, "مزيد من المزايا": more_menu,
+           "قسم الافتارات": avatar_menu, "الرجوع": back_menu, "افلام": movies_cmd, "اطربني": random_cmd,
+           "قسم القيفات": lambda u, c: send_media_cat(u, c, "قيفات")}
+TWO_WORDS = {"فك كتم": unmute_cmd, "فك حظر": unban_cmd, "الغاء كتم": unmute_cmd, "الغاء حظر": unban_cmd}
+TWO_WORDS.update(_TW_EXTRA)
+
+# ---------------- النسخة 14: صورة الترحيب ----------------
+_welcome = {"fid": None, "checked": False}
+
+def get_welcome_fid():
+    return get_set("welcome_photo", "") or None
+
+def set_welcome_fid(fid):
+    if fid:
+        db.execute("INSERT OR REPLACE INTO gset VALUES('welcome_photo',?)", (fid,))
+    else:
+        db.execute("DELETE FROM gset WHERE name='welcome_photo'")
+    db.commit()
+    _welcome["fid"] = fid
+    _welcome["checked"] = bool(fid)
+
+async def profile_photo(c):
+    """أكبر صورة في بروفايل البوت نفسه، أو None. بتتحفظ في الذاكرة."""
+    if _welcome["checked"]:
+        return _welcome["fid"]
+    _welcome["checked"] = True
+    _welcome["fid"] = None
+    try:
+        ph = await c.bot.get_user_profile_photos(user_id=c.bot.id, limit=1)
+        photos = getattr(ph, "photos", None)
+        if photos:
+            _welcome["fid"] = photos[0][-1].file_id
+    except Exception as e:
+        logging.warning("profile photo error: %s", e)
+    return _welcome["fid"]
+
+WELCOME_SET_WORDS = ("صوره الترحيب", "صوره ترحيب", "تعيين صوره الترحيب", "حط صوره الترحيب",
+                     "غير صوره الترحيب", "صورة الترحيب", "صورة ترحيب", "تعيين صورة الترحيب")
+WELCOME_DEL_WORDS = ("مسح صوره الترحيب", "حذف صوره الترحيب", "الغاء صوره الترحيب", "شيل صوره الترحيب",
+                     "مسح صورة الترحيب", "حذف صورة الترحيب", "الغاء صورة الترحيب", "شيل صورة الترحيب")
+
+def norm_cmd(t):
+    t = (t or "").replace("ة", "ه").replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ى", "ي")
+    return " ".join(t.split()).strip()
+
+def is_welcome_set(t):
+    return norm_cmd(t) in WELCOME_SET_WORDS
+
+def is_welcome_del(t):
+    return norm_cmd(t) in WELCOME_DEL_WORDS
+
+async def set_welcome_photo(u, c):
+    if not is_owner(u):
+        return await u.message.reply_text("الأمر ده للمالك بس.")
+    m = u.message
+    r = m.reply_to_message
+    src = None
+    if r is not None and getattr(r, "photo", None):
+        src = r.photo[-1].file_id
+    elif getattr(m, "photo", None):
+        src = m.photo[-1].file_id
+    if not src:
+        return await u.message.reply_text("ابعت الصورة الأول ورد عليها، أو ابعت الصورة ومعاها الكلام: صورة الترحيب")
+    set_welcome_fid(src)
+    await u.message.reply_text("✅ اتحفظت صورة الترحيب. هتظهر مع رسالة /start.")
+
+async def del_welcome_photo(u, c):
+    if not is_owner(u):
+        return await u.message.reply_text("الأمر ده للمالك بس.")
+    had = bool(get_welcome_fid())
+    set_welcome_fid(None)
+    _welcome["checked"] = False
+    if had:
+        return await u.message.reply_text("✅ اتشالت صورة الترحيب. البوت هيرجع لصورة بروفايله، ولو مفيش يبعت النص.")
+    await u.message.reply_text("✅ مفيش صورة ترحيب محفوظة أصلاً — البوت بيستخدم صورة بروفايله، ولو مفيش يبعت النص.")
+
+async def caption_media(u, c):
+    """صور بكابشن: المالك يقدر يظبط صورة الترحيب من الكابشن نفسه."""
+    m = u.message
+    cap = getattr(m, "caption", None)
+    if not cap:
+        return
+    if is_owner(u) and is_welcome_set(cap):
+        await set_welcome_photo(u, c)
+        raise ApplicationHandlerStop
+    if is_owner(u) and is_welcome_del(cap):
+        await del_welcome_photo(u, c)
+        raise ApplicationHandlerStop
+
+BUTTONS.update({
+    "🎮 الألعاب": games_menu, "الالعاب": games_menu, "الألعاب": games_menu, "قسم الالعاب": games_menu,
+    "كلمة السر": password_cmd, "اكس او": xo_cmd, "حجرة ورقة مقص": rps_cmd, "نرد": dice_game,
+    "سؤال عام": general_cmd, "كرة قدم": football_cmd, "معلومات دينية": religion_cmd,
+    "من سيربح": millionaire_cmd, "اعداء ولا اصحاب": friends_cmd, "اسرع رد": speed_cmd,
+    "ترتيب الألعاب": top,
+    "📋 مخالفاتي واعتراضاتي": my_violations, "مخالفاتي": my_violations,
+    "📖 دليل الاستخدام": guide_cmd, "دليل الاستخدام": guide_cmd,
+    "دليل الحماية": guide_section, "دليل الأوامر": guide_section, "دليل المحتوى": guide_section,
+    "دليل التحميل": guide_section, "دليل المخالفات": guide_section,
+    "📰 أخبار البوت": news_cmd, "اخبار البوت": news_cmd, "أخبار البوت": news_cmd,
+    "➕ أضف البوت لمجموعتك": add_to_group, "اضف البوت": add_to_group,
+    "المساعدة والدعم": support_cmd, "المساعدة": support_cmd,
+    "اعدادات القروب": settings_cmd, "فتح اعدادات القروب": settings_cmd,
+    "حذف التهيئات": clear_settings, "حذف التهيئات من القروب": clear_settings,
+    "تخصيص قروب للتقارير": reports_setup, "تخصيص التقارير": reports_setup,
+    "اعتراض": appeal_cmd, "✋ اعتراض": appeal_cmd,
+    "حظر من كل قروباتي": gban_cmd, "حظر من قروباتي (كمشرف)": gban_cmd,
+    "حظر من القروب": ban_cmd,
+    "صورة الترحيب": set_welcome_photo, "مسح صورة الترحيب": del_welcome_photo,
+    "فحص الذكاء": ai_check,
+})
+ALIASES.update({"حزورة": riddle_cmd, "فوازير": riddle_cmd, "اكس": xo_cmd, "حجرة": rps_cmd,
+                "نرد": dice_game, "اسرع": speed_cmd, "عواصم": capitals_cmd, "كورة": football_cmd,
+                "ديني": religion_cmd, "معلومات": religion_cmd, "سيربح": millionaire_cmd,
+                "تحدي": duel_cmd, "اعداء": friends_cmd, "العاب": games_menu, "الالعاب": games_menu,
+                "ذكاء": group_ai_toggle, "فحص": ai_check, "مخالفات": violations_cmd, "مسح مخالفات": clear_violations,
+                "اعتراض": appeal_cmd, "الاعتراضات": appeals_cmd,
+                "قبول": accept_appeal, "رفض": reject_appeal,
+                "اعدادات": settings_cmd, "تخصيص": reports_setup,
+                "حظرعام": gban_cmd})
+TWO_WORDS.update({"من سيربح": millionaire_cmd, "كرة قدم": football_cmd, "معلومات دينية": religion_cmd,
+                  "كلمة السر": password_cmd, "اكس او": xo_cmd, "سؤال عام": general_cmd,
+                  "اعداء ولا": friends_cmd,
+                  "حذف التهيئات": clear_settings, "حظر عام": gban_cmd, "رفع الحظر": gunban_cmd,
+                  "رفع الحظر العام": gunban_cmd, "الغاء التقارير": reports_off,
+                  "مسح مخالفات": clear_violations, "تخصيص التقارير": reports_setup,
+                  "اعدادات القروب": settings_cmd})
+
+async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    us = u.effective_user
+    if not us or us.is_bot or not u.message or not u.message.text:
+        return
+    chat, txt = u.effective_chat.id, u.message.text.strip()
+    private = u.effective_chat.type == "private"
+    if not private:
+        db.execute("INSERT OR REPLACE INTO chats VALUES(?,?)", (chat, u.effective_chat.title or ""))
+        db.commit()
+    if is_welcome_set(txt):
+        return await set_welcome_photo(u, c)
+    if is_welcome_del(txt):
+        return await del_welcome_photo(u, c)
+    if await vote_expire(u, c):
+        return
+    if await rps_move(u, c, txt):
+        return
+    if await xo_move(u, c, txt):
+        return
+    if await vote_cast(u, c, txt):
+        return
+    if private and is_owner(u) and await owner_reply(u, c):
+        return
+    if txt in BUTTONS:
+        return await BUTTONS[txt](u, c)
+    if txt in MEDIA_CATS:
+        return await send_media_cat(u, c, txt)
+    parts = txt.split()
+    fn = ALIASES.get(parts[0]) if parts else None
+    if len(parts) >= 2 and " ".join(parts[:2]) in TWO_WORDS:
+        c.args = parts[2:]
+        return await TWO_WORDS[" ".join(parts[:2])](u, c)
+    if fn:
+        c.args = parts[1:]
+        return await fn(u, c)
+    if await q_answer(u, c, txt):
+        return
+    if await duel_answer(u, c, txt):
+        return
+    try:
+        num = int(txt)
+    except ValueError:
+        num = None
+    consumed = False
+    q = c.chat_data.get("quiz")
+    if q and num is not None:
+        consumed = True
+        if time.time() - q["t"] > 30:
+            c.chat_data.pop("quiz")
+        elif num == q["ans"]:
+            c.chat_data.pop("quiz")
+            add_points(chat, us.id, who(u), 10)
+            await u.message.reply_text("✅ صح يا %s! +10 نقاط." % who(u))
+    g = c.chat_data.get("guess")
+    if g and num is not None:
+        consumed = True
+        if num == g["n"]:
+            c.chat_data.pop("guess")
+            add_points(chat, us.id, who(u), 20)
+            await u.message.reply_text("🎯 برافو! الرقم %d. +20 نقطة." % num)
+        else:
+            g["tries"] -= 1
+            if g["tries"] <= 0:
+                c.chat_data.pop("guess")
+                await u.message.reply_text("خلصت المحاولات. الرقم كان %d." % g["n"])
+            else:
+                await u.message.reply_text(("اكبر ⬆️" if num < g["n"] else "اصغر ⬇️") + " باقي %d." % g["tries"])
+    add_points(chat, us.id, who(u), 1)
+    if not private and not consumed:
+        if await group_ai(u, c, txt):
+            return
+        await group_replies(u, txt)
+    if private and not consumed:
+        if not is_owner(u):
+            await relay_to_owner(u, c)
+        if await ai_reply(u, c, txt, quiet=True):
+            return
+        if is_owner(u):
+            return
+        low = txt.lower()
+        row = db.execute("SELECT answer FROM replies WHERE keyword=?", (low,)).fetchone()
+        if get_set("autoreply") != "on":
+            return
+        if row:
+            ans = row[0]
+        else:
+            ans = next((random.choice(v) for k, v in AUTO_REPLIES.items() if k in low), None)
+        await u.message.reply_text(ans or random.choice(DEFAULT_REPLIES), reply_markup=KEYBOARD)
+
+def main():
+    app = ApplicationBuilder().token(TOKEN).post_init(_post_init).build()
+    for name, fn in [("start", start), ("help", help_cmd), ("id", id_cmd), ("points", points), ("top", top),
+                     ("daily", daily), ("flip", flip), ("dice", dice), ("guess", guess), ("quiz", quiz), ("give", give), ("ai", ai),
+                     ("warn", warn_cmd), ("mute", mute_cmd), ("unmute", unmute_cmd), ("kick", kick_cmd),
+                     ("ban", ban_cmd), ("unban", unban_cmd), ("protect", protect_cmd),
+                     ("myid", myid), ("panel", panel), ("stats", stats), ("users", users_cmd), ("addreply", addreply),
+                     ("delreply", delreply), ("replies", replies_cmd), ("broadcast", broadcast),
+                     ("autoreply", autoreply_cmd), ("rules", rules_cmd), ("play", play_cmd), ("queue", queue_cmd),
+                     ("next", next_cmd), ("stopmusic", stopmusic_cmd), ("profile", points), ("antilink", protect_cmd),
+                     ("addsong", addsong_cmd), ("addcontent", add_content_cmd), ("delsong", delsong_cmd), ("ping", ping_cmd), ("source", source_cmd),
+                     ("violations", my_violations), ("appeal", appeal_cmd), ("appeals", appeals_cmd),
+                     ("accept", accept_appeal), ("reject", reject_appeal), ("settings", settings_cmd),
+                     ("clearsettings", clear_settings), ("reports", reports_setup), ("gban", gban_cmd),
+                     ("gunban", gunban_cmd), ("guide", guide_cmd), ("news", news_cmd), ("addnews", addnews_cmd),
+                     ("support", support_cmd), ("addgroup", add_to_group), ("aicheck", ai_check)]:
+        app.add_handler(CommandHandler(name, fn))
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.StatusUpdate.ALL, guard), group=-1)
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome_new))
+    app.add_handler(MessageHandler(filters.CAPTION, caption_media))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND & ~filters.TEXT & ~filters.StatusUpdate.ALL, private_media))
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
